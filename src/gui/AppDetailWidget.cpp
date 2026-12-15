@@ -4,7 +4,6 @@
 
 #include <QDir>
 #include <QFile>
-#include <QFontDatabase>
 #include <QHBoxLayout>
 #include <QIcon>
 #include <QVBoxLayout>
@@ -31,19 +30,13 @@ void styleBadge(QLabel* label, const QString& text, const QString& bgHex, const 
                              .arg(bgHex, fgHex));
 }
 
-QLabel* makeSelectableLabel(QWidget* parent, bool monospace = false) {
+QLabel* makeSelectableLabel(QWidget* parent) {
     auto* lbl = new QLabel(QStringLiteral("—"), parent);
     lbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
     lbl->setWordWrap(true);
-    if (monospace) {
-        lbl->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-    }
+    lbl->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    lbl->setMinimumWidth(0);
     return lbl;
-}
-
-void setFormRowVisible(QLabel* key, QLabel* value, bool visible) {
-    key->setVisible(visible);
-    value->setVisible(visible);
 }
 
 } // namespace
@@ -82,6 +75,8 @@ AppDetailWidget::AppDetailWidget(const AppManager* manager, QWidget* parent)
 
     m_summaryLabel = new QLabel(this);
     m_summaryLabel->setWordWrap(true);
+    m_summaryLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    m_summaryLabel->setMinimumWidth(0);
     QPalette dimPal = m_summaryLabel->palette();
     dimPal.setColor(QPalette::WindowText, dimPal.color(QPalette::PlaceholderText));
     m_summaryLabel->setPalette(dimPal);
@@ -127,7 +122,7 @@ AppDetailWidget::AppDetailWidget(const AppManager* manager, QWidget* parent)
     connect(m_updateBtn, &QPushButton::clicked, this,
             [this]() { emit updateRequested(m_currentAppId); });
 
-    m_moveToStableBtn = new QPushButton(QStringLiteral("Move to Stable"), m_actionBar);
+    m_moveToStableBtn = new QPushButton(QStringLiteral("Switch to Stable"), m_actionBar);
     m_moveToStableBtn->setIcon(QIcon::fromTheme(QStringLiteral("go-previous")));
     connect(m_moveToStableBtn, &QPushButton::clicked, this,
             [this]() { emit moveToStableRequested(m_currentAppId); });
@@ -196,6 +191,7 @@ AppDetailWidget::AppDetailWidget(const AppManager* manager, QWidget* parent)
     progLayout->addWidget(m_progressBar, 1);
 
     m_progressLabel = new QLabel(m_progressRow);
+    m_progressLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     progLayout->addWidget(m_progressLabel, 1);
 
     m_cancelBtn = new QPushButton(QStringLiteral("Cancel"), m_progressRow);
@@ -217,6 +213,8 @@ AppDetailWidget::AppDetailWidget(const AppManager* manager, QWidget* parent)
     errLayout->setContentsMargins(10, 6, 10, 6);
     m_errorLabel = new QLabel(m_errorBanner);
     m_errorLabel->setWordWrap(true);
+    m_errorLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    m_errorLabel->setMinimumWidth(0);
     m_errorLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
     errLayout->addWidget(m_errorLabel);
     m_errorBanner->setVisible(false);
@@ -225,6 +223,8 @@ AppDetailWidget::AppDetailWidget(const AppManager* manager, QWidget* parent)
     // --- Group 1: Releases & Version ---
     auto* releasesGroup = new QGroupBox(QStringLiteral("Releases"), this);
     m_releasesForm = new QFormLayout(releasesGroup);
+    m_releasesForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    m_releasesForm->setRowWrapPolicy(QFormLayout::DontWrapRows);
     m_releasesForm->setLabelAlignment(Qt::AlignRight | Qt::AlignTop);
     m_releasesForm->setHorizontalSpacing(14);
     m_releasesForm->setVerticalSpacing(6);
@@ -244,20 +244,25 @@ AppDetailWidget::AppDetailWidget(const AppManager* manager, QWidget* parent)
     // --- Group 2: Installation & Integration ---
     auto* installGroup = new QGroupBox(QStringLiteral("Installation && Integration"), this);
     m_installForm = new QFormLayout(installGroup);
+    m_installForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    m_installForm->setRowWrapPolicy(QFormLayout::DontWrapRows);
     m_installForm->setLabelAlignment(Qt::AlignRight | Qt::AlignTop);
     m_installForm->setHorizontalSpacing(14);
     m_installForm->setVerticalSpacing(6);
 
-    m_locationValue = makeSelectableLabel(installGroup, true);
+    m_locationValue = makeSelectableLabel(installGroup);
     m_desktopEntryKey = new QLabel(QStringLiteral("Desktop Entry:"), installGroup);
     m_desktopEntryValue = makeSelectableLabel(installGroup);
     m_iconKey = new QLabel(QStringLiteral("Desktop Icon:"), installGroup);
     m_iconValue = makeSelectableLabel(installGroup);
     m_compatNoteKey = new QLabel(QStringLiteral("Steam Directory:"), installGroup);
-    m_compatNoteValue = makeSelectableLabel(installGroup, true);
+    m_compatNoteValue = makeSelectableLabel(installGroup);
     m_repoValue = new QLabel(installGroup);
     m_repoValue->setOpenExternalLinks(false);
     m_repoValue->setTextFormat(Qt::RichText);
+    m_repoValue->setWordWrap(true);
+    m_repoValue->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    m_repoValue->setMinimumWidth(0);
     connect(m_repoValue, &QLabel::linkActivated, this,
             [this](const QString& url) { emit openReleasesRequested(url); });
 
@@ -269,6 +274,15 @@ AppDetailWidget::AppDetailWidget(const AppManager* manager, QWidget* parent)
     rootLayout->addWidget(installGroup);
 
     rootLayout->addStretch();
+}
+
+int AppDetailWidget::recommendedMinimumWidth() const {
+    const int worstActionBarW = m_updateBtn->sizeHint().width() +
+                                m_repairIntegrationBtn->sizeHint().width() +
+                                m_moveToPreBtn->sizeHint().width() +
+                                m_manageBtn->sizeHint().width();
+    // Account for root left/right margins (36), 4 layout gaps (32), and scrollbar/frame padding (24).
+    return qMax(500, worstActionBarW + 92);
 }
 
 QIcon AppDetailWidget::resolveIcon(const AppSpec& spec) const {
@@ -348,37 +362,44 @@ void AppDetailWidget::setAppState(const AppState& st) {
         m_progressLabel->setText(st.operationStatus);
     }
 
-    // Contextual primary buttons (hide irrelevant buttons completely)
+    // Contextual primary buttons (concise labels so action bar width stays predictable;
+    // exact target tags are shown in tooltips and in the Releases box below).
     const bool showInstall = !st.installed;
     m_installStableBtn->setVisible(showInstall);
     m_installStableBtn->setEnabled(st.canInstallStable());
-    m_installStableBtn->setText(
+    m_installStableBtn->setText(QStringLiteral("Install"));
+    m_installStableBtn->setToolTip(
         st.latestStable.has_value()
-            ? QStringLiteral("Install %1").arg(st.latestStable->tag)
-            : QStringLiteral("Install"));
+            ? QStringLiteral("Install latest stable release (%1)").arg(st.latestStable->tag)
+            : QStringLiteral("Install latest stable release"));
 
     const bool showInstallPre = !st.installed && st.spec.trackPreReleases;
     m_installPreBtn->setVisible(showInstallPre);
     m_installPreBtn->setEnabled(st.canInstallPreRelease());
-    m_installPreBtn->setText(
+    m_installPreBtn->setText(QStringLiteral("Install Pre-release"));
+    m_installPreBtn->setToolTip(
         st.latestPreRelease.has_value()
-            ? QStringLiteral("Install Pre-release (%1)").arg(st.latestPreRelease->tag)
-            : QStringLiteral("Install Pre-release"));
+            ? QStringLiteral("Install latest pre-release (%1)").arg(st.latestPreRelease->tag)
+            : QStringLiteral("No pre-release available"));
 
     const bool showUpdate = st.installed && st.hasUpdate();
     m_updateBtn->setVisible(showUpdate);
     m_updateBtn->setEnabled(showUpdate && !st.busy && !st.checking);
+    m_updateBtn->setText(QStringLiteral("Update"));
     if (const auto target = st.updateTarget(); target.has_value()) {
-        m_updateBtn->setText(QStringLiteral("Update to %1").arg(target->tag));
+        m_updateBtn->setToolTip(QStringLiteral("Update to %1").arg(target->tag));
+    } else {
+        m_updateBtn->setToolTip(QString());
     }
 
     const bool showMoveToStable = st.installed && st.installedIsPreRelease;
     m_moveToStableBtn->setVisible(showMoveToStable);
     m_moveToStableBtn->setEnabled(st.canMoveToStable());
-    m_moveToStableBtn->setText(
-        (st.latestStable.has_value() && st.stableIsAheadOfInstalled())
-            ? QStringLiteral("Move to Stable (%1)").arg(st.latestStable->tag)
-            : QStringLiteral("Switch to Stable"));
+    m_moveToStableBtn->setText(QStringLiteral("Switch to Stable"));
+    m_moveToStableBtn->setToolTip(
+        st.latestStable.has_value()
+            ? QStringLiteral("Switch to stable release %1").arg(st.latestStable->tag)
+            : QStringLiteral("Switch to stable release"));
 
     const bool showMoveToPre = st.installed && !st.installedIsPreRelease && st.spec.trackPreReleases;
     m_moveToPreBtn->setVisible(showMoveToPre);
@@ -441,7 +462,7 @@ void AppDetailWidget::setAppState(const AppState& st) {
         m_preValue->setText(preText);
     }
 
-    setFormRowVisible(m_preKeyLabel, m_preValue, st.spec.trackPreReleases);
+    m_releasesForm->setRowVisible(m_preValue, st.spec.trackPreReleases);
     m_statusValue->setText(st.statusSummary());
 
     // Installation & Integration group
@@ -452,9 +473,9 @@ void AppDetailWidget::setAppState(const AppState& st) {
                                 : st.installPath;
         m_locationValue->setText(st.installed ? loc : QStringLiteral("%1 (not installed yet)").arg(loc));
 
-        setFormRowVisible(m_desktopEntryKey, m_desktopEntryValue, true);
-        setFormRowVisible(m_iconKey, m_iconValue, true);
-        setFormRowVisible(m_compatNoteKey, m_compatNoteValue, false);
+        m_installForm->setRowVisible(m_desktopEntryValue, true);
+        m_installForm->setRowVisible(m_iconValue, true);
+        m_installForm->setRowVisible(m_compatNoteValue, false);
 
         if (!st.installed) {
             m_desktopEntryValue->setText(
@@ -491,9 +512,9 @@ void AppDetailWidget::setAppState(const AppState& st) {
         m_locationValue->setText(
             st.installed ? st.installPath
                          : QStringLiteral("Not installed"));
-        setFormRowVisible(m_desktopEntryKey, m_desktopEntryValue, false);
-        setFormRowVisible(m_iconKey, m_iconValue, false);
-        setFormRowVisible(m_compatNoteKey, m_compatNoteValue, true);
+        m_installForm->setRowVisible(m_desktopEntryValue, false);
+        m_installForm->setRowVisible(m_iconValue, false);
+        m_installForm->setRowVisible(m_compatNoteValue, true);
         m_compatNoteValue->setText(m_manager->paths().compatToolsDir);
     }
 

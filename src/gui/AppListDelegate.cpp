@@ -38,9 +38,9 @@ void AppListDelegate::paint(QPainter* painter,
         }
         painter->setFont(f);
 
-        QColor sectionColor = option.palette.color(QPalette::PlaceholderText);
+        QColor sectionColor = option.palette.color(QPalette::Active, QPalette::PlaceholderText);
         if (!sectionColor.isValid()) {
-            sectionColor = option.palette.color(QPalette::WindowText);
+            sectionColor = option.palette.color(QPalette::Active, QPalette::WindowText);
             sectionColor.setAlpha(170);
         }
         painter->setPen(sectionColor);
@@ -88,7 +88,12 @@ void AppListDelegate::paint(QPainter* painter,
     const int textLeft = iconRect.right() + 10;
     const int textRight = rect.right() - 10;
 
-    // 2. Optional compact status pill on the top-right
+    // 2. Optional compact status pill on the top-right (aligned with title row)
+    QFont titleFont = option.font;
+    titleFont.setBold(true);
+    const QFontMetrics tfm(titleFont);
+    const int titleTop = rect.top() + 7;
+
     const QString badgeText = index.data(RoleBadgeText).toString();
     int badgeWidth = 0;
     if (!badgeText.isEmpty()) {
@@ -101,7 +106,7 @@ void AppListDelegate::paint(QPainter* painter,
         const int bw = bfm.horizontalAdvance(badgeText) + 12;
         const int bh = bfm.height() + 4;
         const int bx = textRight - bw;
-        const int by = rect.top() + 8;
+        const int by = titleTop + (tfm.height() - bh) / 2;
         const QRect badgeRect(bx, by, bw, bh);
 
         const QColor bg(index.data(RoleBadgeBgHex).toString());
@@ -118,15 +123,12 @@ void AppListDelegate::paint(QPainter* painter,
     }
 
     // 3. App name (line 1, bold)
-    QFont titleFont = option.font;
-    titleFont.setBold(true);
     painter->setFont(titleFont);
     painter->setPen(primaryText);
-    const QFontMetrics tfm(titleFont);
     const int titleAvailW = qMax(20, textRight - badgeWidth - textLeft);
     const QString title =
         tfm.elidedText(index.data(Qt::DisplayRole).toString(), Qt::ElideRight, titleAvailW);
-    const QRect titleRect(textLeft, rect.top() + 7, titleAvailW, tfm.height());
+    const QRect titleRect(textLeft, titleTop, titleAvailW, tfm.height());
     painter->drawText(titleRect, Qt::AlignVCenter | Qt::AlignLeft, title);
 
     // 4. Secondary line (version / status / live download progress)

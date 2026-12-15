@@ -29,6 +29,7 @@ SettingsDialog::SettingsDialog(const QString& currentAppsDir,
     root->addWidget(info);
 
     auto* form = new QFormLayout();
+    form->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     form->setSpacing(10);
 
     auto makePickerRow = [this](const QString& initial, const QString& dialogTitle, QLineEdit*& editOut) {

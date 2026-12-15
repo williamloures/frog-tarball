@@ -33,8 +33,6 @@ MainWindow::MainWindow(AppManager* manager, QWidget* parent)
                        ? QStringLiteral("Frog Tarball [SANDBOX]")
                        : QStringLiteral("Frog Tarball"));
     setWindowIcon(QIcon(QStringLiteral(":/icons/frog-tarball.svg")));
-    resize(960, 620);
-    setMinimumSize(720, 480);
 
     // --- Toolbar (focused, uncluttered: Refresh, Update All, Tools menu, Settings) ---
     auto* toolbar = addToolBar(QStringLiteral("Main"));
@@ -181,9 +179,11 @@ MainWindow::MainWindow(AppManager* manager, QWidget* parent)
     auto* detailScroll = new QScrollArea(splitter);
     detailScroll->setWidgetResizable(true);
     detailScroll->setFrameShape(QFrame::StyledPanel);
-    detailScroll->setMinimumWidth(420);
+    detailScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 
     m_detailWidget = new AppDetailWidget(m_manager, detailScroll);
+    const int minDetailW = m_detailWidget->recommendedMinimumWidth();
+    detailScroll->setMinimumWidth(minDetailW);
     connect(m_detailWidget, &AppDetailWidget::installStableRequested, this, &MainWindow::onInstallStable);
     connect(m_detailWidget, &AppDetailWidget::installPreReleaseRequested, this, &MainWindow::onInstallPreRelease);
     connect(m_detailWidget, &AppDetailWidget::updateRequested, this, &MainWindow::onUpdateApp);
@@ -204,7 +204,10 @@ MainWindow::MainWindow(AppManager* manager, QWidget* parent)
     splitter->addWidget(detailScroll);
     splitter->setStretchFactor(0, 0);
     splitter->setStretchFactor(1, 1);
-    splitter->setSizes({310, 630});
+    const int minWindowW = qMax(820, m_appTree->minimumWidth() + minDetailW + 28);
+    setMinimumSize(minWindowW, 500);
+    resize(qMax(960, minWindowW), 620);
+    splitter->setSizes({310, qMax(minDetailW, width() - 330)});
     mainLayout->addWidget(splitter, 1);
 
     // --- Collapsible Activity Log (hidden by default; toggled from status bar) ---

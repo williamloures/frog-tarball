@@ -1325,6 +1325,8 @@ void AppManager::recreateIntegration(const QString& appId) {
                 return;
             }
 
+            bool iconOk = false;
+            QString iconFailure;
             if (iconReply->error() == QNetworkReply::NoError) {
                 const QByteArray bytes = iconReply->readAll();
                 if (!bytes.isEmpty()) {
@@ -1342,17 +1344,26 @@ void AppManager::recreateIntegration(const QString& appId) {
                     }
 
                     QString iconErr;
-                    if (!DesktopIntegration::installIcon(s->spec, m_paths, bytes, &iconErr)) {
-                        emit logMessage(appId, QStringLiteral("Warning: icon install failed: %1").arg(iconErr));
+                    if (DesktopIntegration::installIcon(s->spec, m_paths, bytes, &iconErr)) {
+                        iconOk = true;
+                    } else {
+                        iconFailure = QStringLiteral("icon install failed: %1").arg(iconErr);
+                        emit logMessage(appId, QStringLiteral("Warning: %1").arg(iconFailure));
                     }
+                } else {
+                    iconFailure = QStringLiteral("empty icon response");
                 }
             } else {
-                emit logMessage(appId,
-                                QStringLiteral("Warning: could not download icon: %1")
-                                    .arg(iconReply->errorString()));
+                iconFailure = QStringLiteral("could not download icon: %1").arg(iconReply->errorString());
+                emit logMessage(appId, QStringLiteral("Warning: %1").arg(iconFailure));
             }
 
             DesktopIntegration::refreshDesktopCaches(m_paths);
+            if (!iconOk && !DesktopIntegration::checkStatus(s->spec, m_paths).iconExists) {
+                finishOperation(appId, false,
+                                QStringLiteral("Desktop entry created, but %1").arg(iconFailure));
+                return;
+            }
             finishOperation(appId, true,
                             QStringLiteral("Recreated desktop integration for %1").arg(s->spec.displayName));
         });

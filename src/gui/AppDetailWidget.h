@@ -23,6 +23,7 @@ public:
     void setAppState(const AppState& state);
     void refreshIcon();
     QString currentAppId() const { return m_currentAppId; }
+    int recommendedMinimumWidth() const;
 
 signals:
     void installStableRequested(const QString& appId);

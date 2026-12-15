@@ -157,8 +157,8 @@ RepoReleases ReleaseFetcher::parseAtomFeed(const QByteArray& xmlData,
             } else if (inEntry) {
                 if (name == u"link") {
                     const auto attrs = xml.attributes();
-                    const QString rel = attrs.value(u"rel").toString();
-                    const QString linkHref = attrs.value(u"href").toString();
+                    const QString rel = attrs.value(QLatin1String("rel")).toString();
+                    const QString linkHref = attrs.value(QLatin1String("href")).toString();
                     if (!linkHref.isEmpty() && (rel == QStringLiteral("alternate") || href.isEmpty())) {
                         href = linkHref;
                     }

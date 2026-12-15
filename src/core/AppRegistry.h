@@ -63,6 +63,7 @@ struct AppSpec {
 
     bool stripTopLevelDir = true;
     bool trackPreReleases = true;
+    bool useLatestRedirectForStable = false;
     VersionDetector detector = VersionDetector::ElectronAsar;
     DesktopSpec desktop;
     CleanSpec clean;

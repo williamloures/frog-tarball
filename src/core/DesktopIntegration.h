@@ -8,21 +8,43 @@
 
 namespace tu {
 
+struct IntegrationStatus {
+    bool applicable = false;        // True for DesktopApp with a desktop entry
+    bool desktopEntryExists = false;
+    bool desktopEntryValid = false; // Exec= points to current installPath/binaryRelPath
+    bool iconExists = false;
+    QString desktopFilePath;
+    QString iconFilePath;
+
+    bool isComplete() const {
+        return !applicable || (desktopEntryExists && desktopEntryValid && iconExists);
+    }
+};
+
 class DesktopIntegration {
 public:
+    // Returns true if the app's icon is a PNG (based on magic header or URL extension).
+    static bool isPngIcon(const AppSpec& app, const QByteArray& bytes = {});
+
+    // Returns the expected installed icon path (.png in 256x256/apps or .svg in scalable/apps).
+    static QString expectedIconPath(const AppSpec& app, const Paths& paths);
+
+    // Inspects whether the .desktop entry (with matching Exec=) and icon are installed.
+    static IntegrationStatus checkStatus(const AppSpec& app, const Paths& paths);
+
     // Generates the .desktop file text for the given app and install paths.
     static QString renderDesktopEntry(const AppSpec& app, const Paths& paths);
 
     // Writes the .desktop file atomically into paths.desktopDir.
     static bool installDesktopEntry(const AppSpec& app, const Paths& paths, QString* errorOut = nullptr);
 
-    // Writes the SVG icon atomically into paths.iconsDir/scalable/apps/<iconName>.svg.
+    // Writes the SVG or PNG icon atomically into the appropriate hicolor theme directory.
     static bool installIcon(const AppSpec& app,
                             const Paths& paths,
-                            const QByteArray& svgBytes,
+                            const QByteArray& iconBytes,
                             QString* errorOut = nullptr);
 
-    // Removes the app's .desktop file and scalable SVG icon if present.
+    // Removes the app's .desktop file and installed SVG/PNG icon if present.
     static bool removeIntegration(const AppSpec& app, const Paths& paths, QString* errorOut = nullptr);
 
     // Best-effort refresh of desktop/KDE caches (no-op when paths.isSandboxed is true).

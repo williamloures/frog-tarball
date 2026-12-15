@@ -132,6 +132,7 @@ private slots:
     void testDesktopIntegrationInSandbox();
     void testProtonCompatToolIsolation();
     void testCleanAppAndSelfAssetRegex();
+    void testTeamsForLinuxAndRecreateIntegration();
 };
 
 void TestCore::testVersionPreReleaseAndCompare() {
@@ -446,6 +447,83 @@ void TestCore::testCleanAppAndSelfAssetRegex() {
     QVERIFY(!QFile::exists(paths.desktopFilePath(heroic->desktop.desktopFileName)));
     QVERIFY(!QFile::exists(paths.scalableIconPath(heroic->desktop.iconName)));
     QVERIFY(QDir(unrelatedDir).exists());
+}
+
+void TestCore::testTeamsForLinuxAndRecreateIntegration() {
+    // 1. Registry spec & x86_64 asset regex
+    const auto teams = AppRegistry::findById(QStringLiteral("teams-for-linux"));
+    QVERIFY(teams.has_value());
+    QCOMPARE(teams->kind, AppKind::DesktopApp);
+    QCOMPARE(teams->installFolder, QStringLiteral("TeamsForLinux"));
+    QCOMPARE(teams->binaryRelPath, QStringLiteral("teams-for-linux"));
+    QVERIFY(teams->useLatestRedirectForStable);
+    QVERIFY(!teams->trackPreReleases);
+    QVERIFY(DesktopIntegration::isPngIcon(*teams));
+
+    const QRegularExpression re(teams->assetRegex);
+    QVERIFY(re.match(QStringLiteral("teams-for-linux-2.35.0.tar.gz")).hasMatch());
+    QVERIFY(!re.match(QStringLiteral("teams-for-linux-2.35.0-arm64.tar.gz")).hasMatch());
+    QVERIFY(!re.match(QStringLiteral("teams-for-linux_2.35.0_amd64.deb")).hasMatch());
+    QVERIFY(!re.match(QStringLiteral("teams-for-linux-2.35.0.AppImage")).hasMatch());
+
+    // 2. Integration status check + recreateIntegration (with PNG icon in sandbox)
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const Paths paths = Paths::fromRoot(tmp.path());
+
+    const QString installDir = paths.appInstallDir(teams->installFolder);
+    writeTextFile(QDir(installDir).filePath(teams->binaryRelPath), "#!/bin/sh\n");
+    QVERIFY(writeSyntheticAsar(
+        QDir(installDir).filePath(QStringLiteral("resources/app.asar")),
+        R"({"name":"teams-for-linux","version":"2.35.0"})"));
+
+    // Seed cached PNG icon (minimal valid PNG header) so recreateIntegration runs offline
+    const QByteArray fakePng("\x89PNG\r\n\x1a\nFAKEPNGDATA", 19);
+    writeTextFile(QDir(paths.cachedCardIconDir()).filePath(QStringLiteral("teams-for-linux.png")),
+                  fakePng);
+
+    AppManager mgr(paths);
+    const AppState* st = mgr.stateFor(QStringLiteral("teams-for-linux"));
+    QVERIFY(st && st->installed);
+    QCOMPARE(st->installedVersion, QStringLiteral("2.35.0"));
+    QVERIFY(st->integration.applicable);
+    QVERIFY(!st->integration.isComplete());
+    QVERIFY(!st->integration.desktopEntryExists);
+    QVERIFY(!st->integration.iconExists);
+    QVERIFY(st->canRecreateIntegration());
+
+    // Recreate desktop integration
+    mgr.recreateIntegration(QStringLiteral("teams-for-linux"));
+    st = mgr.stateFor(QStringLiteral("teams-for-linux"));
+    QVERIFY(st->integration.isComplete());
+    QVERIFY(st->integration.desktopEntryExists);
+    QVERIFY(st->integration.desktopEntryValid);
+    QVERIFY(st->integration.iconExists);
+
+    const QString desktopPath = paths.desktopFilePath(teams->desktop.desktopFileName);
+    const QString pngPath = paths.pngIconPath(teams->desktop.iconName);
+    QVERIFY(QFile::exists(desktopPath));
+    QVERIFY(QFile::exists(pngPath));
+
+    // Break Exec= path and verify checkStatus catches outdated desktop entry
+    writeTextFile(desktopPath, "[Desktop Entry]\nName=Teams for Linux\nExec=/old/path/teams-for-linux %U\n");
+    const IntegrationStatus broken = DesktopIntegration::checkStatus(*teams, paths);
+    QVERIFY(broken.desktopEntryExists);
+    QVERIFY(!broken.desktopEntryValid);
+    QVERIFY(!broken.isComplete());
+
+    // Repair it again via recreateIntegration
+    mgr.recreateIntegration(QStringLiteral("teams-for-linux"));
+    st = mgr.stateFor(QStringLiteral("teams-for-linux"));
+    QVERIFY(st->integration.desktopEntryValid);
+    QVERIFY(st->integration.isComplete());
+
+    // Clean targets must include PNG icon + .desktop + install dir + config
+    writeTextFile(QDir(paths.configBaseDir).filePath(QStringLiteral("teams-for-linux/config.json")), "{}");
+    const QStringList cleanTargets = mgr.collectCleanTargets(QStringLiteral("teams-for-linux"));
+    QVERIFY(cleanTargets.contains(installDir));
+    QVERIFY(cleanTargets.contains(desktopPath));
+    QVERIFY(cleanTargets.contains(pngPath));
 }
 
 QTEST_MAIN(TestCore)

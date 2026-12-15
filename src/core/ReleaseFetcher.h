@@ -13,6 +13,7 @@ namespace tu {
 struct TagFilter {
     QString stableTagRegex;
     QString preReleaseTagRegex;
+    bool useLatestRedirectForStable = false;
 };
 
 struct ReleaseInfo {

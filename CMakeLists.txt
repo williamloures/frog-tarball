@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(frog-tarball VERSION 0.1.0 LANGUAGES CXX)
+project(frog-tarball VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -67,8 +67,10 @@ target_compile_options(frog_tarball_core PRIVATE
 
 add_executable(frog-tarball
     src/main.cpp
-    src/gui/AppCardWidget.h
-    src/gui/AppCardWidget.cpp
+    src/gui/AppListDelegate.h
+    src/gui/AppListDelegate.cpp
+    src/gui/AppDetailWidget.h
+    src/gui/AppDetailWidget.cpp
     src/gui/SettingsDialog.h
     src/gui/SettingsDialog.cpp
     src/gui/MainWindow.h

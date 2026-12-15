@@ -176,6 +176,11 @@ bool AppState::canClean() const {
     return hasCleanableFiles && !busy;
 }
 
+bool AppState::canRecreateIntegration() const {
+    return installed && !busy && spec.kind == AppKind::DesktopApp &&
+           !spec.desktop.desktopFileName.isEmpty();
+}
+
 bool AppState::preReleaseIsAheadOfStable() const {
     if (!latestPreRelease.has_value()) {
         return false;
@@ -315,6 +320,7 @@ void AppManager::refreshLocalState(AppState& st) {
 void AppManager::refreshDesktopAppLocalState(AppState& st) {
     st.managedCompatPaths.clear();
     st.installPath = m_paths.appInstallDir(st.spec.installFolder);
+    st.integration = DesktopIntegration::checkStatus(st.spec, m_paths);
     const QDir dir(st.installPath);
     if (!dir.exists()) {
         st.installed = false;
@@ -368,6 +374,7 @@ void AppManager::refreshCompatToolLocalState(AppState& st) {
     st.installedTag.clear();
     st.installPath.clear();
     st.managedCompatPaths.clear();
+    st.integration = IntegrationStatus{};
 
     const QDir compatDir(m_paths.compatToolsDir);
     if (!compatDir.exists() || st.spec.compatFolderRegex.isEmpty()) {
@@ -523,7 +530,11 @@ void AppManager::checkApp(const QString& appId) {
     emit appStateChanged(appId);
 
     const QString repo = st->spec.githubRepo;
-    const TagFilter filter{st->spec.stableTagRegex, st->spec.preReleaseTagRegex};
+    const TagFilter filter{
+        st->spec.stableTagRegex,
+        st->spec.preReleaseTagRegex,
+        st->spec.useLatestRedirectForStable,
+    };
 
     m_fetcher.fetchRepoReleases(repo, filter, [this, appId](RepoReleases res) {
         AppState* s = mutableStateFor(appId);
@@ -1023,16 +1034,26 @@ void AppManager::finalizeInstall(const QString& appId,
             if (!s) {
                 return;
             }
+            QByteArray iconBytes;
             if (iconReply->error() == QNetworkReply::NoError) {
-                const QByteArray svg = iconReply->readAll();
-                QString iconErr;
-                if (!DesktopIntegration::installIcon(s->spec, m_paths, svg, &iconErr)) {
-                    emit logMessage(appId, QStringLiteral("Warning: icon install failed: %1").arg(iconErr));
-                }
+                iconBytes = iconReply->readAll();
             } else {
                 emit logMessage(appId,
                                 QStringLiteral("Warning: could not download icon: %1")
                                     .arg(iconReply->errorString()));
+                const QString cached = cachedIconPathFor(appId);
+                if (!cached.isEmpty()) {
+                    QFile cf(cached);
+                    if (cf.open(QIODevice::ReadOnly)) {
+                        iconBytes = cf.readAll();
+                    }
+                }
+            }
+            if (!iconBytes.isEmpty()) {
+                QString iconErr;
+                if (!DesktopIntegration::installIcon(s->spec, m_paths, iconBytes, &iconErr)) {
+                    emit logMessage(appId, QStringLiteral("Warning: icon install failed: %1").arg(iconErr));
+                }
             }
 
             DesktopIntegration::refreshDesktopCaches(m_paths);
@@ -1135,6 +1156,7 @@ QStringList AppManager::collectCleanTargets(const QString& appId) const {
         }
         if (!st->spec.desktop.iconName.isEmpty()) {
             addIfExists(m_paths.scalableIconPath(st->spec.desktop.iconName));
+            addIfExists(m_paths.pngIconPath(st->spec.desktop.iconName));
         }
     }
 
@@ -1205,6 +1227,151 @@ void AppManager::cleanApp(const QString& appId) {
                         .arg(targets.size()));
 }
 
+void AppManager::recreateIntegration(const QString& appId) {
+    AppState* st = mutableStateFor(appId);
+    if (!st || st->busy) {
+        return;
+    }
+    if (st->spec.kind != AppKind::DesktopApp || st->spec.desktop.desktopFileName.isEmpty()) {
+        emit operationFinished(appId, false,
+                               QStringLiteral("%1 does not use desktop integration").arg(st->spec.displayName));
+        return;
+    }
+    if (!st->installed) {
+        emit operationFinished(appId, false,
+                               QStringLiteral("%1 is not installed").arg(st->spec.displayName));
+        return;
+    }
+
+    st->busy = true;
+    st->lastError.clear();
+    st->progressPercent = -1;
+    st->operationStatus = QStringLiteral("Recreating desktop integration...");
+    ActiveTask task;
+    m_activeTasks.insert(appId, task);
+    emit appStateChanged(appId);
+
+    QString desktopErr;
+    if (!DesktopIntegration::installDesktopEntry(st->spec, m_paths, &desktopErr)) {
+        finishOperation(appId, false,
+                        QStringLiteral("Failed to write desktop entry: %1").arg(desktopErr));
+        return;
+    }
+
+    // 1. Self app: use bundled SVG or embedded resource
+    if (st->spec.isSelfApp) {
+        QByteArray svgBytes;
+        QFile bundledSvg(QDir(st->installPath).filePath(QStringLiteral("frog-tarball.svg")));
+        if (bundledSvg.open(QIODevice::ReadOnly)) {
+            svgBytes = bundledSvg.readAll();
+        } else {
+            QFile resSvg(st->spec.desktop.embeddedIconPath);
+            if (resSvg.open(QIODevice::ReadOnly)) {
+                svgBytes = resSvg.readAll();
+            }
+        }
+        QString iconErr;
+        if (!svgBytes.isEmpty() && !DesktopIntegration::installIcon(st->spec, m_paths, svgBytes, &iconErr)) {
+            finishOperation(appId, false, QStringLiteral("Desktop entry created, but icon failed: %1").arg(iconErr));
+            return;
+        }
+        DesktopIntegration::refreshDesktopCaches(m_paths);
+        finishOperation(appId, true,
+                        QStringLiteral("Recreated desktop integration for %1").arg(st->spec.displayName));
+        return;
+    }
+
+    // 2. Try cached icon first (instant, works offline)
+    const QString cachedIcon = cachedIconPathFor(appId);
+    if (!cachedIcon.isEmpty()) {
+        QFile f(cachedIcon);
+        if (f.open(QIODevice::ReadOnly)) {
+            const QByteArray bytes = f.readAll();
+            if (!bytes.isEmpty()) {
+                QString iconErr;
+                if (!DesktopIntegration::installIcon(st->spec, m_paths, bytes, &iconErr)) {
+                    finishOperation(appId, false,
+                                    QStringLiteral("Desktop entry created, but icon failed: %1").arg(iconErr));
+                    return;
+                }
+                DesktopIntegration::refreshDesktopCaches(m_paths);
+                finishOperation(appId, true,
+                                QStringLiteral("Recreated desktop integration for %1").arg(st->spec.displayName));
+                return;
+            }
+        }
+    }
+
+    // 3. Download icon from upstream iconUrl if not cached
+    const QString iconUrl = st->spec.desktop.iconUrl;
+    if (!iconUrl.isEmpty()) {
+        st->operationStatus = QStringLiteral("Downloading desktop icon...");
+        emit appStateChanged(appId);
+
+        QNetworkReply* iconReply = m_nam.get(makeDownloadRequest(QUrl(iconUrl)));
+        m_activeTasks[appId].reply = iconReply;
+
+        connect(iconReply, &QNetworkReply::finished, this, [this, appId, iconReply]() {
+            iconReply->deleteLater();
+            if (m_activeTasks.contains(appId)) {
+                m_activeTasks[appId].reply = nullptr;
+            }
+            AppState* s = mutableStateFor(appId);
+            if (!s) {
+                return;
+            }
+            if (!m_activeTasks.contains(appId) || m_activeTasks[appId].cancelFlag->load()) {
+                finishOperation(appId, false, QStringLiteral("Cancelled"));
+                return;
+            }
+
+            if (iconReply->error() == QNetworkReply::NoError) {
+                const QByteArray bytes = iconReply->readAll();
+                if (!bytes.isEmpty()) {
+                    // Cache card icon as well
+                    const QString ext = DesktopIntegration::isPngIcon(s->spec, bytes)
+                                            ? QStringLiteral("png")
+                                            : QStringLiteral("svg");
+                    const QString cacheDest =
+                        QDir(m_paths.cachedCardIconDir()).filePath(QStringLiteral("%1.%2").arg(appId, ext));
+                    QDir().mkpath(QFileInfo(cacheDest).absolutePath());
+                    QSaveFile cf(cacheDest);
+                    if (cf.open(QIODevice::WriteOnly | QIODevice::Truncate) &&
+                        cf.write(bytes) == bytes.size() && cf.commit()) {
+                        emit iconCached(appId);
+                    }
+
+                    QString iconErr;
+                    if (!DesktopIntegration::installIcon(s->spec, m_paths, bytes, &iconErr)) {
+                        emit logMessage(appId, QStringLiteral("Warning: icon install failed: %1").arg(iconErr));
+                    }
+                }
+            } else {
+                emit logMessage(appId,
+                                QStringLiteral("Warning: could not download icon: %1")
+                                    .arg(iconReply->errorString()));
+            }
+
+            DesktopIntegration::refreshDesktopCaches(m_paths);
+            finishOperation(appId, true,
+                            QStringLiteral("Recreated desktop integration for %1").arg(s->spec.displayName));
+        });
+        return;
+    }
+
+    DesktopIntegration::refreshDesktopCaches(m_paths);
+    finishOperation(appId, true,
+                    QStringLiteral("Recreated desktop integration for %1").arg(st->spec.displayName));
+}
+
+void AppManager::recreateAllIntegrations() {
+    for (const auto& st : m_states) {
+        if (st.canRecreateIntegration()) {
+            recreateIntegration(st.spec.id);
+        }
+    }
+}
+
 bool AppManager::needsSelfIntegration(QString* reasonOut) const {
     const auto selfSpec = AppRegistry::findById(QStringLiteral("frog-tarball"));
     if (!selfSpec.has_value()) {
@@ -1230,25 +1397,18 @@ bool AppManager::needsSelfIntegration(QString* reasonOut) const {
         return true;
     }
 
-    const QString desktopPath = m_paths.desktopFilePath(selfSpec->desktop.desktopFileName);
-    const QString iconPath = m_paths.scalableIconPath(selfSpec->desktop.iconName);
-    if (!QFile::exists(desktopPath) || !QFile::exists(iconPath)) {
+    const IntegrationStatus intSt = DesktopIntegration::checkStatus(*selfSpec, m_paths);
+    if (!intSt.desktopEntryExists || !intSt.iconExists) {
         if (reasonOut) {
             *reasonOut = QStringLiteral("Desktop entry or icon for Frog Tarball is missing.");
         }
         return true;
     }
-
-    QFile df(desktopPath);
-    if (df.open(QIODevice::ReadOnly)) {
-        const QString content = QString::fromUtf8(df.readAll());
-        const QString expectedExec = QStringLiteral("Exec=%1").arg(QDir(expectedDir).filePath(selfSpec->binaryRelPath));
-        if (!content.contains(expectedExec)) {
-            if (reasonOut) {
-                *reasonOut = QStringLiteral("Frog Tarball's .desktop entry points to an outdated path.");
-            }
-            return true;
+    if (!intSt.desktopEntryValid) {
+        if (reasonOut) {
+            *reasonOut = QStringLiteral("Frog Tarball's .desktop entry points to an outdated path.");
         }
+        return true;
     }
 
     return false;

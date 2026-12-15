@@ -2,6 +2,7 @@
 
 #include "core/AppRegistry.h"
 #include "core/ArchiveExtractor.h"
+#include "core/DesktopIntegration.h"
 #include "core/Paths.h"
 #include "core/ReleaseFetcher.h"
 #include "core/Version.h"
@@ -37,6 +38,7 @@ struct AppState {
     QString installPath;
     QStringList managedCompatPaths;
     bool hasCleanableFiles = false;
+    IntegrationStatus integration;
 
     // Remote state
     bool checking = false;
@@ -60,6 +62,7 @@ struct AppState {
     bool canMoveToStable() const;
     bool canUninstall() const;
     bool canClean() const;
+    bool canRecreateIntegration() const;
     bool preReleaseIsAheadOfStable() const;
     bool stableIsAheadOfInstalled() const;
     QString statusSummary() const;
@@ -107,6 +110,12 @@ public:
 
     // Full clean wipe of all targets returned by collectCleanTargets(appId).
     void cleanApp(const QString& appId);
+
+    // Recreates .desktop entry + icon + desktop cache refresh for an installed DesktopApp.
+    void recreateIntegration(const QString& appId);
+
+    // Recreates desktop integration for all currently installed DesktopApps.
+    void recreateAllIntegrations();
 
     // First-run self-integration helpers (checks if running binary is in <appsDir>/FrogTarball
     // and whether .desktop + icon are installed and pointing to the right path).

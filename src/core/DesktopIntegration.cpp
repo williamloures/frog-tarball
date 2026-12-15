@@ -9,6 +9,85 @@
 
 namespace tu {
 
+namespace {
+
+bool hasPngMagic(const QByteArray& bytes) {
+    static const QByteArray kPngSig("\x89PNG\r\n\x1a\n", 8);
+    return bytes.size() >= kPngSig.size() && bytes.startsWith(kPngSig);
+}
+
+} // namespace
+
+bool DesktopIntegration::isPngIcon(const AppSpec& app, const QByteArray& bytes) {
+    if (!bytes.isEmpty()) {
+        return hasPngMagic(bytes);
+    }
+    if (!app.desktop.embeddedIconPath.isEmpty()) {
+        return app.desktop.embeddedIconPath.endsWith(QStringLiteral(".png"), Qt::CaseInsensitive);
+    }
+    return app.desktop.iconUrl.endsWith(QStringLiteral(".png"), Qt::CaseInsensitive);
+}
+
+QString DesktopIntegration::expectedIconPath(const AppSpec& app, const Paths& paths) {
+    if (app.desktop.iconName.isEmpty()) {
+        return {};
+    }
+    return isPngIcon(app) ? paths.pngIconPath(app.desktop.iconName)
+                          : paths.scalableIconPath(app.desktop.iconName);
+}
+
+IntegrationStatus DesktopIntegration::checkStatus(const AppSpec& app, const Paths& paths) {
+    IntegrationStatus st;
+    if (app.kind != AppKind::DesktopApp || app.desktop.desktopFileName.isEmpty()) {
+        st.applicable = false;
+        return st;
+    }
+
+    st.applicable = true;
+    st.desktopFilePath = paths.desktopFilePath(app.desktop.desktopFileName);
+    st.desktopEntryExists = QFile::exists(st.desktopFilePath);
+
+    if (st.desktopEntryExists) {
+        QFile df(st.desktopFilePath);
+        if (df.open(QIODevice::ReadOnly)) {
+            const QString content = QString::fromUtf8(df.readAll());
+            const QString execPath = QDir(paths.appInstallDir(app.installFolder)).filePath(app.binaryRelPath);
+            const QString expectedPrefix = QStringLiteral("Exec=") + execPath;
+            const QStringList lines = content.split(QLatin1Char('\n'));
+            for (const QString& rawLine : lines) {
+                const QString line = rawLine.trimmed();
+                if (line == expectedPrefix || line.startsWith(expectedPrefix + QLatin1Char(' '))) {
+                    st.desktopEntryValid = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!app.desktop.iconName.isEmpty()) {
+        const QString expected = expectedIconPath(app, paths);
+        const QString svgPath = paths.scalableIconPath(app.desktop.iconName);
+        const QString pngPath = paths.pngIconPath(app.desktop.iconName);
+        if (QFile::exists(expected)) {
+            st.iconExists = true;
+            st.iconFilePath = expected;
+        } else if (QFile::exists(svgPath)) {
+            st.iconExists = true;
+            st.iconFilePath = svgPath;
+        } else if (QFile::exists(pngPath)) {
+            st.iconExists = true;
+            st.iconFilePath = pngPath;
+        } else {
+            st.iconExists = false;
+            st.iconFilePath = expected;
+        }
+    } else {
+        st.iconExists = true;
+    }
+
+    return st;
+}
+
 QString DesktopIntegration::renderDesktopEntry(const AppSpec& app, const Paths& paths) {
     const QString execPath = QDir(paths.appInstallDir(app.installFolder)).filePath(app.binaryRelPath);
     QString execLine = execPath;
@@ -75,13 +154,18 @@ bool DesktopIntegration::installDesktopEntry(const AppSpec& app, const Paths& pa
 
 bool DesktopIntegration::installIcon(const AppSpec& app,
                                      const Paths& paths,
-                                     const QByteArray& svgBytes,
+                                     const QByteArray& iconBytes,
                                      QString* errorOut) {
-    if (app.desktop.iconName.isEmpty() || svgBytes.isEmpty()) {
+    if (app.desktop.iconName.isEmpty() || iconBytes.isEmpty()) {
         return true;
     }
 
-    const QString iconPath = paths.scalableIconPath(app.desktop.iconName);
+    const bool png = isPngIcon(app, iconBytes);
+    const QString iconPath = png ? paths.pngIconPath(app.desktop.iconName)
+                                 : paths.scalableIconPath(app.desktop.iconName);
+    const QString otherPath = png ? paths.scalableIconPath(app.desktop.iconName)
+                                  : paths.pngIconPath(app.desktop.iconName);
+
     const QString parentDir = QFileInfo(iconPath).absolutePath();
     if (!QDir().mkpath(parentDir)) {
         if (errorOut) {
@@ -98,11 +182,15 @@ bool DesktopIntegration::installIcon(const AppSpec& app,
         return false;
     }
 
-    if (file.write(svgBytes) != svgBytes.size() || !file.commit()) {
+    if (file.write(iconBytes) != iconBytes.size() || !file.commit()) {
         if (errorOut) {
             *errorOut = QStringLiteral("Failed to save icon '%1': %2").arg(iconPath, file.errorString());
         }
         return false;
+    }
+
+    if (otherPath != iconPath && QFile::exists(otherPath)) {
+        QFile::remove(otherPath);
     }
     return true;
 }
@@ -119,10 +207,15 @@ bool DesktopIntegration::removeIntegration(const AppSpec& app, const Paths& path
     }
 
     if (!app.desktop.iconName.isEmpty()) {
-        const QString iconPath = paths.scalableIconPath(app.desktop.iconName);
-        if (QFile::exists(iconPath) && !QFile::remove(iconPath)) {
-            if (errorOut) *errorOut = QStringLiteral("Failed to remove %1").arg(iconPath);
-            allOk = false;
+        const QStringList iconPaths = {
+            paths.scalableIconPath(app.desktop.iconName),
+            paths.pngIconPath(app.desktop.iconName),
+        };
+        for (const QString& iconPath : iconPaths) {
+            if (QFile::exists(iconPath) && !QFile::remove(iconPath)) {
+                if (errorOut) *errorOut = QStringLiteral("Failed to remove %1").arg(iconPath);
+                allOk = false;
+            }
         }
     }
 

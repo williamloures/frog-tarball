@@ -32,6 +32,7 @@ struct Paths {
     QString compatToolInstallDir(const QString& versionedFolderName) const;
     QString desktopFilePath(const QString& desktopFileName) const;
     QString scalableIconPath(const QString& iconName) const;
+    QString pngIconPath(const QString& iconName, int size = 256) const;
     QString cachedCardIconDir() const;
 };
 

@@ -263,6 +263,35 @@ QVector<ReleaseAsset> ReleaseFetcher::parseExpandedAssetsHtml(const QString& rep
 void ReleaseFetcher::fetchRepoReleases(const QString& repo,
                                        const TagFilter& filter,
                                        std::function<void(RepoReleases)> callback) {
+    if (filter.useLatestRedirectForStable) {
+        const QUrl latestUrl(QStringLiteral("https://github.com/%1/releases/latest").arg(repo));
+        QNetworkReply* latestReply = m_nam->get(makeGitHubRequest(latestUrl));
+        connect(latestReply, &QNetworkReply::finished, this,
+                [latestReply, filter, cb = std::move(callback)]() mutable {
+                    latestReply->deleteLater();
+                    RepoReleases out;
+                    if (latestReply->error() != QNetworkReply::NoError) {
+                        out.error = QStringLiteral("Network error fetching latest release: %1")
+                                        .arg(latestReply->errorString());
+                        cb(std::move(out));
+                        return;
+                    }
+                    const QString effUrl = latestReply->url().toString();
+                    if (auto stable = parseLatestRedirectHtml(effUrl, latestReply->readAll());
+                        stable.has_value()) {
+                        if (filter.stableTagRegex.isEmpty() ||
+                            QRegularExpression(filter.stableTagRegex).match(stable->tag).hasMatch()) {
+                            out.hadEntries = true;
+                            out.stable = std::move(stable);
+                        }
+                    } else {
+                        out.error = QStringLiteral("Could not determine latest stable release tag");
+                    }
+                    cb(std::move(out));
+                });
+        return;
+    }
+
     const QUrl atomUrl(QStringLiteral("https://github.com/%1/releases.atom").arg(repo));
     QNetworkReply* reply = m_nam->get(makeGitHubRequest(atomUrl));
 

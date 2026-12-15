@@ -116,6 +116,46 @@ const QVector<AppSpec>& AppRegistry::allApps() {
             },
         },
         AppSpec{
+            .id = QStringLiteral("teams-for-linux"),
+            .displayName = QStringLiteral("Teams for Linux"),
+            .summary = QStringLiteral("Unofficial Microsoft Teams desktop client for Linux"),
+            .githubRepo = QStringLiteral("IsmaelMartinez/teams-for-linux"),
+            .kind = AppKind::DesktopApp,
+            .isSelfApp = false,
+            .installFolder = QStringLiteral("TeamsForLinux"),
+            .compatFolderRegex = QString(),
+            .binaryRelPath = QStringLiteral("teams-for-linux"),
+            // Verified against teams-for-linux-2.35.0.tar.gz (explicitly excludes -arm64.tar.gz)
+            .assetRegex = QStringLiteral(R"(^teams-for-linux-(?!.*-arm64\.tar\.gz$)[^/]+\.tar\.gz$)"),
+            .stableTagRegex = QString(),
+            .preReleaseTagRegex = QString(),
+            .stripTopLevelDir = true,
+            // Upstream occasionally flags plain semver tags (e.g. v2.33.0) as GitHub pre-releases;
+            // use /releases/latest redirect so we always track the true latest stable release.
+            .trackPreReleases = false,
+            .useLatestRedirectForStable = true,
+            .detector = VersionDetector::ElectronAsar,
+            .desktop = DesktopSpec{
+                .desktopFileName = QStringLiteral("teams-for-linux.desktop"),
+                .name = QStringLiteral("Teams for Linux"),
+                .comment = QStringLiteral("Unofficial client for Microsoft Teams for Linux"),
+                .execArgs = QStringLiteral("%U"),
+                .iconName = QStringLiteral("teams-for-linux"),
+                .iconUrl = QStringLiteral(
+                    "https://raw.githubusercontent.com/IsmaelMartinez/teams-for-linux/main/build/icons/256x256.png"),
+                .embeddedIconPath = QString(),
+                .startupWMClass = QStringLiteral("teams-for-linux"),
+                .mimeType = QStringLiteral("x-scheme-handler/msteams;x-scheme-handler/web+msteams;"),
+                .categories = QStringLiteral("Chat;Network;Office;"),
+                .singleMainWindow = false,
+            },
+            .clean = CleanSpec{
+                .configRelPaths = {QStringLiteral("teams-for-linux")},
+                .cacheRelPaths = {QStringLiteral("teams-for-linux")},
+                .stateRelPaths = {},
+            },
+        },
+        AppSpec{
             .id = QStringLiteral("proton-ge"),
             .displayName = QStringLiteral("Proton-GE"),
             .summary = QStringLiteral("GloriousEggroll custom Steam Proton (compatibilitytools.d, x86_64)"),

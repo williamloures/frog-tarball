@@ -1,17 +1,25 @@
 #include "gui/MainWindow.h"
 
+#include "core/DesktopIntegration.h"
+#include "gui/AppListDelegate.h"
 #include "gui/SettingsDialog.h"
 
 #include <QApplication>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QFontDatabase>
 #include <QHBoxLayout>
 #include <QIcon>
+#include <QKeySequence>
+#include <QMenu>
 #include <QMessageBox>
 #include <QProcess>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QSplitter>
 #include <QStatusBar>
 #include <QToolBar>
 #include <QUrl>
@@ -19,29 +27,16 @@
 
 namespace tu {
 
-namespace {
-
-QLabel* makeSectionHeader(const QString& title, QWidget* parent) {
-    auto* lbl = new QLabel(title, parent);
-    QFont f = lbl->font();
-    f.setBold(true);
-    f.setPointSize(f.pointSize() + 1);
-    lbl->setFont(f);
-    lbl->setContentsMargins(2, 6, 2, 2);
-    return lbl;
-}
-
-} // namespace
-
 MainWindow::MainWindow(AppManager* manager, QWidget* parent)
     : QMainWindow(parent), m_manager(manager) {
     setWindowTitle(m_manager->paths().isSandboxed
                        ? QStringLiteral("Frog Tarball [SANDBOX]")
                        : QStringLiteral("Frog Tarball"));
     setWindowIcon(QIcon(QStringLiteral(":/icons/frog-tarball.svg")));
-    resize(960, 740);
+    resize(960, 620);
+    setMinimumSize(720, 480);
 
-    // Toolbar
+    // --- Toolbar (focused, uncluttered: Refresh, Update All, Tools menu, Settings) ---
     auto* toolbar = addToolBar(QStringLiteral("Main"));
     toolbar->setMovable(false);
     toolbar->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
@@ -53,6 +48,8 @@ MainWindow::MainWindow(AppManager* manager, QWidget* parent)
             statusBar()->showMessage(QStringLiteral("Checking GitHub releases..."));
             m_manager->checkAll();
         });
+    m_refreshAction->setShortcut(QKeySequence::Refresh);
+    m_refreshAction->setToolTip(QStringLiteral("Refresh local state and check GitHub releases (F5)"));
 
     m_updateAllAction = toolbar->addAction(
         QIcon::fromTheme(QStringLiteral("system-software-update")),
@@ -61,23 +58,43 @@ MainWindow::MainWindow(AppManager* manager, QWidget* parent)
     m_updateAllAction->setEnabled(false);
 
     toolbar->addSeparator();
-    toolbar->addAction(
+
+    auto* toolsBtn = new QToolButton(toolbar);
+    toolsBtn->setText(QStringLiteral("Tools"));
+    toolsBtn->setIcon(QIcon::fromTheme(QStringLiteral("folder-open")));
+    toolsBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    toolsBtn->setPopupMode(QToolButton::InstantPopup);
+
+    auto* toolsMenu = new QMenu(toolsBtn);
+    m_recreateAllAct = toolsMenu->addAction(
+        QIcon::fromTheme(QStringLiteral("tools-wizard")),
+        QStringLiteral("Recreate All Desktop Integrations"),
+        this, &MainWindow::onRecreateAllIntegrations);
+    toolsMenu->addSeparator();
+    toolsMenu->addAction(
         QIcon::fromTheme(QStringLiteral("folder-open")),
         QStringLiteral("Open Apps Folder"),
         this, [this]() {
             QDir().mkpath(m_manager->paths().appsDir);
             QDesktopServices::openUrl(QUrl::fromLocalFile(m_manager->paths().appsDir));
         });
-
-    toolbar->addAction(
+    toolsMenu->addAction(
         QIcon::fromTheme(QStringLiteral("applications-games")),
         QStringLiteral("Open Proton Folder"),
         this, [this]() {
             QDir().mkpath(m_manager->paths().compatToolsDir);
             QDesktopServices::openUrl(QUrl::fromLocalFile(m_manager->paths().compatToolsDir));
         });
+    toolsMenu->addAction(
+        QIcon::fromTheme(QStringLiteral("application-x-desktop")),
+        QStringLiteral("Open Desktop Entries Folder"),
+        this, [this]() {
+            QDir().mkpath(m_manager->paths().desktopDir);
+            QDesktopServices::openUrl(QUrl::fromLocalFile(m_manager->paths().desktopDir));
+        });
+    toolsBtn->setMenu(toolsMenu);
+    toolbar->addWidget(toolsBtn);
 
-    toolbar->addSeparator();
     m_settingsAction = toolbar->addAction(
         QIcon::fromTheme(QStringLiteral("configure")),
         QStringLiteral("Settings"),
@@ -87,20 +104,20 @@ MainWindow::MainWindow(AppManager* manager, QWidget* parent)
         m_settingsAction->setToolTip(QStringLiteral("Disabled in --root sandbox mode"));
     }
 
-    // Central widget
+    // --- Central Layout ---
     auto* central = new QWidget(this);
     auto* mainLayout = new QVBoxLayout(central);
-    mainLayout->setContentsMargins(12, 12, 12, 12);
-    mainLayout->setSpacing(10);
+    mainLayout->setContentsMargins(8, 8, 8, 6);
+    mainLayout->setSpacing(8);
 
     if (m_manager->paths().isSandboxed) {
         auto* banner = new QFrame(central);
         banner->setFrameShape(QFrame::StyledPanel);
         banner->setStyleSheet(QStringLiteral(
-            "QFrame { background-color: #4a3800; border: 1px solid #d4a017; border-radius: 5px; } "
+            "QFrame { background-color: #4a3800; border: 1px solid #d4a017; border-radius: 4px; } "
             "QLabel { color: #ffe89e; font-weight: 600; }"));
         auto* bannerLayout = new QHBoxLayout(banner);
-        bannerLayout->setContentsMargins(10, 6, 10, 6);
+        bannerLayout->setContentsMargins(10, 5, 10, 5);
         auto* bannerLbl = new QLabel(
             QStringLiteral("SANDBOX MODE — Apps, configs, .desktop files, icons, and Proton tools are isolated to: %1")
                 .arg(m_manager->paths().sandboxRoot),
@@ -110,14 +127,14 @@ MainWindow::MainWindow(AppManager* manager, QWidget* parent)
         mainLayout->addWidget(banner);
     }
 
-    // First-run / self-integration banner (only shown when outside sandbox and not installed/integrated)
+    // First-run / self-integration banner
     m_selfBanner = new QFrame(central);
     m_selfBanner->setFrameShape(QFrame::StyledPanel);
     m_selfBanner->setStyleSheet(QStringLiteral(
-        "QFrame { background-color: #16324f; border: 1px solid #38bdf8; border-radius: 5px; } "
+        "QFrame { background-color: #16324f; border: 1px solid #38bdf8; border-radius: 4px; } "
         "QLabel { color: #e0f2fe; font-weight: 500; }"));
     auto* selfLayout = new QHBoxLayout(m_selfBanner);
-    selfLayout->setContentsMargins(10, 6, 10, 6);
+    selfLayout->setContentsMargins(10, 5, 10, 5);
     selfLayout->setSpacing(8);
 
     m_selfBannerLabel = new QLabel(m_selfBanner);
@@ -138,63 +155,316 @@ MainWindow::MainWindow(AppManager* manager, QWidget* parent)
     m_selfBanner->setVisible(false);
     mainLayout->addWidget(m_selfBanner);
 
-    auto* scrollArea = new QScrollArea(central);
-    scrollArea->setWidgetResizable(true);
-    scrollArea->setFrameShape(QFrame::NoFrame);
+    // --- Master-Detail Splitter ---
+    auto* splitter = new QSplitter(Qt::Horizontal, central);
+    splitter->setChildrenCollapsible(false);
 
-    auto* listContainer = new QWidget(scrollArea);
-    auto* listLayout = new QVBoxLayout(listContainer);
-    listLayout->setContentsMargins(0, 0, 4, 0);
-    listLayout->setSpacing(10);
+    // Left Pane: Compact Categorized List
+    m_appTree = new QTreeWidget(splitter);
+    m_appTree->setHeaderHidden(true);
+    m_appTree->setRootIsDecorated(false);
+    m_appTree->setItemsExpandable(false);
+    m_appTree->setExpandsOnDoubleClick(false);
+    m_appTree->setIndentation(0);
+    m_appTree->setUniformRowHeights(false);
+    m_appTree->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_appTree->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_appTree->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_appTree->setItemDelegate(new AppListDelegate(m_appTree));
+    m_appTree->setContextMenuPolicy(Qt::CustomContextMenu);
+    m_appTree->setMinimumWidth(250);
 
-    auto addCardsForKind = [&](AppKind kind, const QString& heading) {
-        bool headerAdded = false;
-        for (const auto& st : m_manager->states()) {
-            if (st.spec.kind != kind) {
-                continue;
-            }
-            if (!headerAdded) {
-                listLayout->addWidget(makeSectionHeader(heading, listContainer));
-                headerAdded = true;
-            }
-            auto* card = new AppCardWidget(st.spec, m_manager, listContainer);
-            card->updateState(st);
+    connect(m_appTree, &QTreeWidget::currentItemChanged, this, &MainWindow::onCurrentItemChanged);
+    connect(m_appTree, &QWidget::customContextMenuRequested, this, &MainWindow::onListContextMenu);
 
-            connect(card, &AppCardWidget::installStableRequested, this, &MainWindow::onInstallStable);
-            connect(card, &AppCardWidget::installPreReleaseRequested, this, &MainWindow::onInstallPreRelease);
-            connect(card, &AppCardWidget::updateRequested, this, &MainWindow::onUpdateApp);
-            connect(card, &AppCardWidget::moveToPreReleaseRequested, this, &MainWindow::onMoveToPreRelease);
-            connect(card, &AppCardWidget::moveToStableRequested, this, &MainWindow::onMoveToStable);
-            connect(card, &AppCardWidget::uninstallRequested, this, &MainWindow::onUninstallApp);
-            connect(card, &AppCardWidget::cleanRequested, this, &MainWindow::onCleanApp);
-            connect(card, &AppCardWidget::cancelRequested, m_manager, &AppManager::cancelOperation);
-            connect(card, &AppCardWidget::openReleasesRequested, this,
-                    [](const QString& url) { QDesktopServices::openUrl(QUrl(url)); });
+    // Right Pane: Scrollable Inspector & Contextual Actions
+    auto* detailScroll = new QScrollArea(splitter);
+    detailScroll->setWidgetResizable(true);
+    detailScroll->setFrameShape(QFrame::StyledPanel);
+    detailScroll->setMinimumWidth(420);
 
-            m_cards.insert(st.spec.id, card);
-            listLayout->addWidget(card);
-        }
-    };
+    m_detailWidget = new AppDetailWidget(m_manager, detailScroll);
+    connect(m_detailWidget, &AppDetailWidget::installStableRequested, this, &MainWindow::onInstallStable);
+    connect(m_detailWidget, &AppDetailWidget::installPreReleaseRequested, this, &MainWindow::onInstallPreRelease);
+    connect(m_detailWidget, &AppDetailWidget::updateRequested, this, &MainWindow::onUpdateApp);
+    connect(m_detailWidget, &AppDetailWidget::moveToPreReleaseRequested, this, &MainWindow::onMoveToPreRelease);
+    connect(m_detailWidget, &AppDetailWidget::moveToStableRequested, this, &MainWindow::onMoveToStable);
+    connect(m_detailWidget, &AppDetailWidget::recreateIntegrationRequested, this, &MainWindow::onRecreateIntegration);
+    connect(m_detailWidget, &AppDetailWidget::openInstallFolderRequested, this, &MainWindow::onOpenInstallFolder);
+    connect(m_detailWidget, &AppDetailWidget::checkAppRequested, this, &MainWindow::onCheckApp);
+    connect(m_detailWidget, &AppDetailWidget::uninstallRequested, this, &MainWindow::onUninstallApp);
+    connect(m_detailWidget, &AppDetailWidget::cleanRequested, this, &MainWindow::onCleanApp);
+    connect(m_detailWidget, &AppDetailWidget::cancelRequested, m_manager, &AppManager::cancelOperation);
+    connect(m_detailWidget, &AppDetailWidget::openReleasesRequested, this,
+            [](const QString& url) { QDesktopServices::openUrl(QUrl(url)); });
 
-    addCardsForKind(AppKind::DesktopApp, QStringLiteral("Desktop Applications"));
-    addCardsForKind(AppKind::SteamCompatTool, QStringLiteral("Steam Compatibility Tools (Proton)"));
-    listLayout->addStretch();
+    detailScroll->setWidget(m_detailWidget);
 
-    scrollArea->setWidget(listContainer);
-    mainLayout->addWidget(scrollArea, 1);
+    splitter->addWidget(m_appTree);
+    splitter->addWidget(detailScroll);
+    splitter->setStretchFactor(0, 0);
+    splitter->setStretchFactor(1, 1);
+    splitter->setSizes({310, 630});
+    mainLayout->addWidget(splitter, 1);
+
+    // --- Collapsible Activity Log (hidden by default; toggled from status bar) ---
+    m_logView = new QPlainTextEdit(central);
+    m_logView->setReadOnly(true);
+    m_logView->setMaximumBlockCount(500);
+    m_logView->setFixedHeight(130);
+    m_logView->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    m_logView->setPlaceholderText(QStringLiteral("Activity log will appear here (downloads, SHA-256 verification, extraction, integration)..."));
+    m_logView->setVisible(false);
+    mainLayout->addWidget(m_logView);
+
     setCentralWidget(central);
+
+    // Status bar toggle for Activity Log
+    m_logToggleBtn = new QToolButton(statusBar());
+    m_logToggleBtn->setText(QStringLiteral("Activity Log"));
+    m_logToggleBtn->setIcon(QIcon::fromTheme(QStringLiteral("utilities-log-viewer")));
+    m_logToggleBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    m_logToggleBtn->setCheckable(true);
+    m_logToggleBtn->setAutoRaise(true);
+    connect(m_logToggleBtn, &QToolButton::toggled, m_logView, &QWidget::setVisible);
+    statusBar()->addPermanentWidget(m_logToggleBtn);
+
+    // Populate list & select first app
+    populateAppList();
 
     connect(m_manager, &AppManager::appStateChanged, this, &MainWindow::onAppStateChanged);
     connect(m_manager, &AppManager::iconCached, this, &MainWindow::onIconCached);
     connect(m_manager, &AppManager::allChecksFinished, this, &MainWindow::onAllChecksFinished);
     connect(m_manager, &AppManager::operationFinished, this, &MainWindow::onOperationFinished);
     connect(m_manager, &AppManager::selfUpdateCompleted, this, &MainWindow::onSelfUpdateCompleted);
+    connect(m_manager, &AppManager::logMessage, this, &MainWindow::onLogMessage);
 
     updateSelfIntegrationBanner();
+    updateToolbarState();
 
     statusBar()->showMessage(QStringLiteral("Checking GitHub releases..."));
     m_manager->fetchCardIcons();
     m_manager->checkAll();
+}
+
+void MainWindow::populateAppList() {
+    m_appTree->clear();
+    m_items.clear();
+
+    QTreeWidgetItem* firstAppItem = nullptr;
+
+    auto addGroup = [&](AppKind kind, const QString& heading) {
+        auto* sectionItem = new QTreeWidgetItem(m_appTree);
+        sectionItem->setText(0, heading);
+        sectionItem->setData(0, RoleIsSection, true);
+        sectionItem->setFlags(Qt::ItemIsEnabled);
+
+        for (const auto& st : m_manager->states()) {
+            if (st.spec.kind != kind) {
+                continue;
+            }
+            auto* item = new QTreeWidgetItem(sectionItem);
+            item->setData(0, RoleIsSection, false);
+            item->setData(0, RoleAppId, st.spec.id);
+            item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable);
+            m_items.insert(st.spec.id, item);
+            updateListItem(st.spec.id);
+            if (!firstAppItem) {
+                firstAppItem = item;
+            }
+        }
+        sectionItem->setExpanded(true);
+    };
+
+    addGroup(AppKind::DesktopApp, QStringLiteral("Desktop Applications"));
+    addGroup(AppKind::SteamCompatTool, QStringLiteral("Steam Compatibility Tools"));
+
+    if (firstAppItem) {
+        m_appTree->setCurrentItem(firstAppItem);
+    }
+}
+
+QIcon MainWindow::resolveListIcon(const AppSpec& spec) const {
+    QIcon icon;
+
+    if (!spec.desktop.embeddedIconPath.isEmpty()) {
+        icon = QIcon(spec.desktop.embeddedIconPath);
+    }
+    if (icon.isNull() && spec.kind == AppKind::DesktopApp && !spec.desktop.iconName.isEmpty()) {
+        const QString expected = DesktopIntegration::expectedIconPath(spec, m_manager->paths());
+        if (!expected.isEmpty() && QFile::exists(expected)) {
+            icon = QIcon(expected);
+        }
+    }
+    if (icon.isNull()) {
+        const QString cached = m_manager->cachedIconPathFor(spec.id);
+        if (!cached.isEmpty() && QFile::exists(cached)) {
+            icon = QIcon(cached);
+        }
+    }
+    if (icon.isNull() && !spec.desktop.iconName.isEmpty()) {
+        icon = QIcon::fromTheme(spec.desktop.iconName);
+    }
+    if (icon.isNull()) {
+        icon = QIcon::fromTheme(spec.kind == AppKind::SteamCompatTool
+                                    ? QStringLiteral("applications-games")
+                                    : QStringLiteral("application-x-executable"));
+    }
+    return icon;
+}
+
+void MainWindow::updateListItem(const QString& appId) {
+    QTreeWidgetItem* item = m_items.value(appId, nullptr);
+    const AppState* st = m_manager->stateFor(appId);
+    if (!item || !st) {
+        return;
+    }
+
+    item->setText(0, st->spec.displayName);
+    item->setIcon(0, resolveListIcon(st->spec));
+    item->setData(0, RoleBusy, st->busy);
+    item->setData(0, RoleProgress, st->progressPercent);
+
+    // Secondary line + compact badge
+    QString subtitle;
+    QString badgeText;
+    QString badgeBg;
+    QString badgeFg = QStringLiteral("#ffffff");
+
+    if (st->busy) {
+        subtitle = st->operationStatus.isEmpty() ? QStringLiteral("Working...") : st->operationStatus;
+        badgeText = (st->progressPercent >= 0) ? QStringLiteral("%1%").arg(st->progressPercent)
+                                               : QStringLiteral("Busy");
+        badgeBg = QStringLiteral("#2563eb");
+    } else if (!st->installed) {
+        if (st->checking) {
+            subtitle = QStringLiteral("Not installed · Checking...");
+        } else if (st->latestStable.has_value()) {
+            subtitle = QStringLiteral("Not installed · Latest %1").arg(st->latestStable->tag);
+        } else if (st->fetchError) {
+            subtitle = QStringLiteral("Not installed · Check failed");
+        } else {
+            subtitle = QStringLiteral("Not installed");
+        }
+    } else {
+        const QString ver = st->installedVersion.isEmpty() ? QStringLiteral("Installed") : st->installedVersion;
+        const bool brokenIntegration =
+            st->spec.kind == AppKind::DesktopApp && !st->integration.isComplete();
+
+        if (st->hasUpdate()) {
+            const auto target = st->updateTarget();
+            subtitle = QStringLiteral("%1 → %2").arg(ver, target->tag);
+            badgeText = QStringLiteral("Update");
+            badgeBg = QStringLiteral("#2563eb");
+        } else if (brokenIntegration) {
+            subtitle = QStringLiteral("%1 · Integration missing").arg(ver);
+            badgeText = QStringLiteral("! Setup");
+            badgeBg = QStringLiteral("#b45309");
+        } else if (st->installedIsPreRelease) {
+            subtitle = st->stableIsAheadOfInstalled() && st->latestStable.has_value()
+                           ? QStringLiteral("%1 · Stable %2 available").arg(ver, st->latestStable->tag)
+                           : QStringLiteral("%1 · Up to date").arg(ver);
+            badgeText = QStringLiteral("Pre");
+            badgeBg = QStringLiteral("#7b2cbf");
+        } else if (st->checking) {
+            subtitle = QStringLiteral("%1 · Checking...").arg(ver);
+            badgeText = QStringLiteral("Stable");
+            badgeBg = QStringLiteral("#2a7b4f");
+        } else {
+            subtitle = QStringLiteral("%1 · Up to date").arg(ver);
+            badgeText = QStringLiteral("Stable");
+            badgeBg = QStringLiteral("#2a7b4f");
+        }
+    }
+
+    item->setData(0, RoleSubtitle, subtitle);
+    item->setData(0, RoleBadgeText, badgeText);
+    item->setData(0, RoleBadgeBgHex, badgeBg);
+    item->setData(0, RoleBadgeFgHex, badgeFg);
+}
+
+void MainWindow::onCurrentItemChanged(QTreeWidgetItem* current, QTreeWidgetItem* previous) {
+    Q_UNUSED(previous);
+    if (!current || current->data(0, RoleIsSection).toBool()) {
+        return;
+    }
+    const QString appId = current->data(0, RoleAppId).toString();
+    if (const AppState* st = m_manager->stateFor(appId)) {
+        m_detailWidget->setAppState(*st);
+    }
+}
+
+void MainWindow::onListContextMenu(const QPoint& pos) {
+    QTreeWidgetItem* item = m_appTree->itemAt(pos);
+    if (!item || item->data(0, RoleIsSection).toBool()) {
+        return;
+    }
+    const QString appId = item->data(0, RoleAppId).toString();
+    const AppState* st = m_manager->stateFor(appId);
+    if (!st) {
+        return;
+    }
+    m_appTree->setCurrentItem(item);
+
+    QMenu menu(this);
+    if (st->busy) {
+        menu.addAction(QIcon::fromTheme(QStringLiteral("process-stop")),
+                       QStringLiteral("Cancel Operation"),
+                       this, [this, appId]() { m_manager->cancelOperation(appId); });
+    } else if (!st->installed) {
+        QAction* instAct = menu.addAction(
+            QIcon::fromTheme(QStringLiteral("download")),
+            QStringLiteral("Install Stable"),
+            this, [this, appId]() { onInstallStable(appId); });
+        instAct->setEnabled(st->canInstallStable());
+        if (st->spec.trackPreReleases) {
+            QAction* preAct = menu.addAction(
+                QIcon::fromTheme(QStringLiteral("applications-development")),
+                QStringLiteral("Install Pre-release"),
+                this, [this, appId]() { onInstallPreRelease(appId); });
+            preAct->setEnabled(st->canInstallPreRelease());
+        }
+    } else {
+        if (st->hasUpdate()) {
+            menu.addAction(QIcon::fromTheme(QStringLiteral("system-software-update")),
+                           QStringLiteral("Update"),
+                           this, [this, appId]() { onUpdateApp(appId); });
+        }
+        if (st->spec.kind == AppKind::DesktopApp) {
+            menu.addAction(QIcon::fromTheme(QStringLiteral("tools-wizard")),
+                           QStringLiteral("Recreate Desktop Integration"),
+                           this, [this, appId]() { onRecreateIntegration(appId); });
+        }
+        menu.addAction(QIcon::fromTheme(QStringLiteral("folder-open")),
+                       QStringLiteral("Open Install Folder"),
+                       this, [this, appId]() { onOpenInstallFolder(appId); });
+    }
+
+    menu.addAction(QIcon::fromTheme(QStringLiteral("view-refresh")),
+                   QStringLiteral("Check for Updates"),
+                   this, [this, appId]() { onCheckApp(appId); });
+    menu.addAction(QIcon::fromTheme(QStringLiteral("internet-web-browser")),
+                   QStringLiteral("Open GitHub Releases"),
+                   this, [repo = st->spec.githubRepo]() {
+                       QDesktopServices::openUrl(
+                           QUrl(QStringLiteral("https://github.com/%1/releases").arg(repo)));
+                   });
+
+    if (!st->busy && (st->canUninstall() || st->canClean())) {
+        menu.addSeparator();
+        if (st->canUninstall()) {
+            menu.addAction(QIcon::fromTheme(QStringLiteral("edit-delete")),
+                           QStringLiteral("Uninstall..."),
+                           this, [this, appId]() { onUninstallApp(appId); });
+        }
+        if (st->canClean()) {
+            menu.addAction(QIcon::fromTheme(QStringLiteral("edit-clear-all")),
+                           QStringLiteral("Clean (Full Wipe)..."),
+                           this, [this, appId]() { onCleanApp(appId); });
+        }
+    }
+
+    menu.exec(m_appTree->viewport()->mapToGlobal(pos));
 }
 
 void MainWindow::updateSelfIntegrationBanner() {
@@ -237,9 +507,10 @@ void MainWindow::closeEvent(QCloseEvent* event) {
 }
 
 void MainWindow::onAppStateChanged(const QString& appId) {
-    if (auto* card = m_cards.value(appId, nullptr)) {
+    updateListItem(appId);
+    if (m_detailWidget->currentAppId() == appId) {
         if (const AppState* st = m_manager->stateFor(appId)) {
-            card->updateState(*st);
+            m_detailWidget->setAppState(*st);
         }
     }
     updateToolbarState();
@@ -247,8 +518,9 @@ void MainWindow::onAppStateChanged(const QString& appId) {
 }
 
 void MainWindow::onIconCached(const QString& appId) {
-    if (auto* card = m_cards.value(appId, nullptr)) {
-        card->refreshIcon();
+    updateListItem(appId);
+    if (m_detailWidget->currentAppId() == appId) {
+        m_detailWidget->refreshIcon();
     }
 }
 
@@ -294,6 +566,11 @@ void MainWindow::onSelfUpdateCompleted(const QString& newBinaryPath, const QStri
     }
 }
 
+void MainWindow::onLogMessage(const QString& appId, const QString& message) {
+    const QString ts = QDateTime::currentDateTime().toString(QStringLiteral("HH:mm:ss"));
+    m_logView->appendPlainText(QStringLiteral("[%1] [%2] %3").arg(ts, appId, message));
+}
+
 void MainWindow::onInstallStable(const QString& appId) {
     const AppState* st = m_manager->stateFor(appId);
     if (!st || !st->latestStable.has_value()) return;
@@ -327,7 +604,7 @@ void MainWindow::onMoveToPreRelease(const QString& appId) {
     if (!st->preReleaseIsAheadOfStable()) {
         msg += QStringLiteral("\n\nNote: This pre-release is older than the latest stable release.");
     }
-    const auto ans = QMessageBox::question(this, QStringLiteral("Move to Pre-release"), msg);
+    const auto ans = QMessageBox::question(this, QStringLiteral("Switch to Pre-release"), msg);
     if (ans == QMessageBox::Yes) {
         m_manager->installOrSwitch(appId, TargetChannel::PreRelease);
     }
@@ -343,10 +620,41 @@ void MainWindow::onMoveToStable(const QString& appId) {
         msg += QStringLiteral(
             "\n\nNote: This will downgrade from a newer pre-release back to the latest stable version.");
     }
-    const auto ans = QMessageBox::question(this, QStringLiteral("Move to Stable"), msg);
+    const auto ans = QMessageBox::question(this, QStringLiteral("Switch to Stable"), msg);
     if (ans == QMessageBox::Yes) {
         m_manager->installOrSwitch(appId, TargetChannel::Stable);
     }
+}
+
+void MainWindow::onRecreateIntegration(const QString& appId) {
+    m_manager->recreateIntegration(appId);
+}
+
+void MainWindow::onRecreateAllIntegrations() {
+    int count = 0;
+    for (const auto& st : m_manager->states()) {
+        if (st.canRecreateIntegration()) {
+            ++count;
+        }
+    }
+    if (count == 0) {
+        statusBar()->showMessage(QStringLiteral("No installed desktop applications to integrate."), 5000);
+        return;
+    }
+    m_manager->recreateAllIntegrations();
+}
+
+void MainWindow::onOpenInstallFolder(const QString& appId) {
+    const AppState* st = m_manager->stateFor(appId);
+    if (!st || !st->installed || st->installPath.isEmpty()) {
+        return;
+    }
+    QDesktopServices::openUrl(QUrl::fromLocalFile(st->installPath));
+}
+
+void MainWindow::onCheckApp(const QString& appId) {
+    statusBar()->showMessage(QStringLiteral("Checking GitHub releases..."));
+    m_manager->checkApp(appId);
 }
 
 void MainWindow::onUninstallApp(const QString& appId) {
@@ -467,13 +775,19 @@ void MainWindow::onInstallSelfNow() {
 
 void MainWindow::updateToolbarState() {
     bool anyChecking = false;
-    bool anyUpdatable = false;
+    int updatableCount = 0;
+    int integrableCount = 0;
     for (const auto& st : m_manager->states()) {
         if (st.checking) anyChecking = true;
-        if (st.hasUpdate() && !st.busy) anyUpdatable = true;
+        if (st.hasUpdate() && !st.busy) ++updatableCount;
+        if (st.canRecreateIntegration()) ++integrableCount;
     }
     m_refreshAction->setEnabled(!anyChecking);
-    m_updateAllAction->setEnabled(anyUpdatable);
+    m_updateAllAction->setEnabled(updatableCount > 0);
+    m_updateAllAction->setText(updatableCount > 0
+                                   ? QStringLiteral("Update All (%1)").arg(updatableCount)
+                                   : QStringLiteral("Update All"));
+    m_recreateAllAct->setEnabled(integrableCount > 0);
 }
 
 } // namespace tu

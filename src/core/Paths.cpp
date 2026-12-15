@@ -113,6 +113,10 @@ QString Paths::scalableIconPath(const QString& iconName) const {
     return QDir(iconsDir).filePath(QStringLiteral("scalable/apps/%1.svg").arg(iconName));
 }
 
+QString Paths::pngIconPath(const QString& iconName, int size) const {
+    return QDir(iconsDir).filePath(QStringLiteral("%1x%1/apps/%2.png").arg(size).arg(iconName));
+}
+
 QString Paths::cachedCardIconDir() const {
     return QDir(cacheBaseDir).filePath(QStringLiteral("frog-tarball/icons"));
 }

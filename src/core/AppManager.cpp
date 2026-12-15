@@ -1,0 +1,1365 @@
+#include "core/AppManager.h"
+
+#include "core/AsarReader.h"
+#include "core/DesktopIntegration.h"
+#include "core/ProcessCheck.h"
+
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QFutureWatcher>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QUrl>
+#include <QtConcurrent/QtConcurrentRun>
+#include <filesystem>
+#include <unistd.h>
+
+namespace tu {
+
+namespace {
+
+constexpr const char* kMetadataFileName = ".frog-tarball.json";
+constexpr const char* kLegacyMetadataFileName = ".tarball-updater.json";
+
+QString readMetadataTag(const QString& appDir, QString* channelOut = nullptr) {
+    QFile f(QDir(appDir).filePath(QString::fromLatin1(kMetadataFileName)));
+    if (!f.exists()) {
+        f.setFileName(QDir(appDir).filePath(QString::fromLatin1(kLegacyMetadataFileName)));
+    }
+    if (!f.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    if (!doc.isObject()) {
+        return {};
+    }
+    const QJsonObject obj = doc.object();
+    if (channelOut) {
+        *channelOut = obj.value(QStringLiteral("channel")).toString();
+    }
+    return obj.value(QStringLiteral("tag")).toString();
+}
+
+bool writeMetadata(const QString& stagingDir,
+                   const AppSpec& spec,
+                   const QString& tag,
+                   TargetChannel channel,
+                   const QString& assetFileName,
+                   const QString& sha256,
+                   QString* errorOut) {
+    QJsonObject obj;
+    obj.insert(QStringLiteral("appId"), spec.id);
+    obj.insert(QStringLiteral("tag"), tag);
+    obj.insert(QStringLiteral("channel"),
+               channel == TargetChannel::PreRelease ? QStringLiteral("prerelease")
+                                                    : QStringLiteral("stable"));
+    if (!assetFileName.isEmpty()) {
+        obj.insert(QStringLiteral("asset"), assetFileName);
+    }
+    if (!sha256.isEmpty()) {
+        obj.insert(QStringLiteral("sha256"), sha256);
+    }
+    obj.insert(QStringLiteral("installedAt"),
+               QDateTime::currentDateTimeUtc().toString(Qt::ISODate));
+
+    QSaveFile f(QDir(stagingDir).filePath(QString::fromLatin1(kMetadataFileName)));
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (errorOut) *errorOut = QStringLiteral("Failed writing metadata: %1").arg(f.errorString());
+        return false;
+    }
+    const QByteArray bytes = QJsonDocument(obj).toJson(QJsonDocument::Indented);
+    if (f.write(bytes) != bytes.size() || !f.commit()) {
+        if (errorOut) *errorOut = QStringLiteral("Failed committing metadata: %1").arg(f.errorString());
+        return false;
+    }
+    return true;
+}
+
+QNetworkRequest makeDownloadRequest(const QUrl& url) {
+    QNetworkRequest req(url);
+    req.setHeader(QNetworkRequest::UserAgentHeader,
+                  QStringLiteral("frog-tarball/" FROG_TARBALL_VERSION));
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                     QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setTransferTimeout(60000);
+    return req;
+}
+
+void removePathQuietly(const QString& path) {
+    if (path.isEmpty()) {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(std::filesystem::path(path.toStdString()), ec);
+}
+
+QString formatBytes(qint64 bytes) {
+    if (bytes < 1024) return QStringLiteral("%1 B").arg(bytes);
+    if (bytes < 1024 * 1024) return QStringLiteral("%1 KiB").arg(bytes / 1024.0, 0, 'f', 1);
+    return QStringLiteral("%1 MiB").arg(bytes / (1024.0 * 1024.0), 0, 'f', 1);
+}
+
+bool looksLikeGitNightlySuffix(const QString& s) {
+    static const QRegularExpression gitDescRe(QStringLiteral(R"(-\d+-g[0-9a-fA-F]{7,})"));
+    return gitDescRe.match(s).hasMatch();
+}
+
+QString canonicalOrAbsolute(const QString& path) {
+    std::error_code ec;
+    const auto p = std::filesystem::weakly_canonical(std::filesystem::path(path.toStdString()), ec);
+    if (!ec) {
+        return QString::fromStdString(p.string());
+    }
+    return QFileInfo(path).absoluteFilePath();
+}
+
+} // namespace
+
+// --- AppState derived helpers -----------------------------------------------
+
+bool AppState::canInstallStable() const {
+    return !installed && !busy && !checking && latestStable.has_value();
+}
+
+bool AppState::canInstallPreRelease() const {
+    return !installed && !busy && !checking && spec.trackPreReleases && latestPreRelease.has_value();
+}
+
+std::optional<ReleaseInfo> AppState::updateTarget() const {
+    if (!installed || installedVersion.isEmpty()) {
+        return std::nullopt;
+    }
+    if (installedIsPreRelease) {
+        if (latestPreRelease.has_value() &&
+            Version::compare(installedVersion, latestPreRelease->tag) == VersionCompare::Older) {
+            return latestPreRelease;
+        }
+        return std::nullopt;
+    }
+    if (latestStable.has_value() &&
+        Version::compare(installedVersion, latestStable->tag) == VersionCompare::Older) {
+        return latestStable;
+    }
+    return std::nullopt;
+}
+
+bool AppState::hasUpdate() const {
+    return updateTarget().has_value();
+}
+
+bool AppState::canMoveToPreRelease() const {
+    if (!installed || installedIsPreRelease || busy || checking ||
+        !spec.trackPreReleases || !latestPreRelease.has_value()) {
+        return false;
+    }
+    return Version::compare(installedVersion, latestPreRelease->tag) != VersionCompare::Same;
+}
+
+bool AppState::canMoveToStable() const {
+    if (!installed || !installedIsPreRelease || busy || checking || !latestStable.has_value()) {
+        return false;
+    }
+    return true;
+}
+
+bool AppState::canUninstall() const {
+    return installed && !busy;
+}
+
+bool AppState::canClean() const {
+    return hasCleanableFiles && !busy;
+}
+
+bool AppState::preReleaseIsAheadOfStable() const {
+    if (!latestPreRelease.has_value()) {
+        return false;
+    }
+    if (!latestStable.has_value()) {
+        return true;
+    }
+    const auto cmp = Version::compare(latestPreRelease->tag, latestStable->tag);
+    if (cmp == VersionCompare::Newer) {
+        return true;
+    }
+    if (cmp == VersionCompare::Unknown &&
+        !latestPreRelease->isoUtc.isEmpty() && !latestStable->isoUtc.isEmpty()) {
+        return latestPreRelease->isoUtc > latestStable->isoUtc;
+    }
+    return false;
+}
+
+bool AppState::stableIsAheadOfInstalled() const {
+    if (!installed || !latestStable.has_value() || installedVersion.isEmpty()) {
+        return false;
+    }
+    return Version::compare(installedVersion, latestStable->tag) == VersionCompare::Older;
+}
+
+QString AppState::statusSummary() const {
+    if (busy) {
+        return operationStatus.isEmpty() ? QStringLiteral("Working...") : operationStatus;
+    }
+    if (checking) {
+        return QStringLiteral("Checking GitHub releases...");
+    }
+    if (fetchError) {
+        return QStringLiteral("Check failed: %1").arg(fetchErrorMessage);
+    }
+    if (!installed) {
+        return QStringLiteral("Not installed");
+    }
+    if (hasUpdate()) {
+        const auto target = updateTarget();
+        return installedIsPreRelease
+                   ? QStringLiteral("Pre-release update available (%1)").arg(target->tag)
+                   : QStringLiteral("Update available (%1)").arg(target->tag);
+    }
+    if (installedIsPreRelease && stableIsAheadOfInstalled()) {
+        return QStringLiteral("Newer stable available (%1)").arg(latestStable->tag);
+    }
+    if (installedIsPreRelease) {
+        return QStringLiteral("Up to date (pre-release)");
+    }
+    if (latestStable.has_value() &&
+        Version::compare(installedVersion, latestStable->tag) == VersionCompare::Newer) {
+        return QStringLiteral("Local version is newer than stable");
+    }
+    return QStringLiteral("Up to date");
+}
+
+// --- AppManager -------------------------------------------------------------
+
+AppManager::AppManager(const Paths& paths, QObject* parent)
+    : QObject(parent), m_paths(paths), m_fetcher(&m_nam, this) {
+    for (const auto& spec : AppRegistry::allApps()) {
+        AppState st;
+        st.spec = spec;
+        refreshLocalState(st);
+        m_states.push_back(std::move(st));
+    }
+}
+
+AppManager::~AppManager() {
+    for (auto it = m_activeTasks.begin(); it != m_activeTasks.end(); ++it) {
+        if (it->cancelFlag) {
+            it->cancelFlag->store(true);
+        }
+        if (it->reply) {
+            it->reply->abort();
+        }
+        if (it->extractFuture.isRunning()) {
+            it->extractFuture.waitForFinished();
+        }
+        cleanupTaskDirs(*it);
+    }
+}
+
+void AppManager::setPaths(const Paths& newPaths) {
+    m_paths = newPaths;
+    refreshLocalStates();
+}
+
+std::optional<QString> AppManager::readProtonVersionFile(const QString& compatDir) {
+    QFile f(QDir(compatDir).filePath(QStringLiteral("version")));
+    if (!f.open(QIODevice::ReadOnly)) {
+        return std::nullopt;
+    }
+    const QString line = QString::fromUtf8(f.readLine()).trimmed();
+    if (line.isEmpty()) {
+        return std::nullopt;
+    }
+    const QStringList parts = line.split(QRegularExpression(QStringLiteral(R"(\s+)")), Qt::SkipEmptyParts);
+    if (parts.size() >= 2) {
+        return parts[1];
+    }
+    return parts[0];
+}
+
+const AppState* AppManager::stateFor(const QString& appId) const {
+    for (const auto& st : m_states) {
+        if (st.spec.id == appId) {
+            return &st;
+        }
+    }
+    return nullptr;
+}
+
+AppState* AppManager::mutableStateFor(const QString& appId) {
+    for (auto& st : m_states) {
+        if (st.spec.id == appId) {
+            return &st;
+        }
+    }
+    return nullptr;
+}
+
+QString AppManager::baseInstallParentDir(const AppSpec& spec) const {
+    return (spec.kind == AppKind::SteamCompatTool) ? m_paths.compatToolsDir : m_paths.appsDir;
+}
+
+void AppManager::refreshLocalState(AppState& st) {
+    if (st.spec.kind == AppKind::SteamCompatTool) {
+        refreshCompatToolLocalState(st);
+    } else {
+        refreshDesktopAppLocalState(st);
+    }
+    st.hasCleanableFiles = !collectCleanTargets(st.spec.id).isEmpty();
+}
+
+void AppManager::refreshDesktopAppLocalState(AppState& st) {
+    st.managedCompatPaths.clear();
+    st.installPath = m_paths.appInstallDir(st.spec.installFolder);
+    const QDir dir(st.installPath);
+    if (!dir.exists()) {
+        st.installed = false;
+        st.installedVersion.clear();
+        st.installedIsPreRelease = false;
+        st.installedTag.clear();
+        return;
+    }
+
+    QString metaChannel;
+    const QString metaTag = readMetadataTag(st.installPath, &metaChannel);
+
+    std::optional<QString> detectedVer;
+    if (st.spec.detector == VersionDetector::ElectronAsar) {
+        detectedVer = AsarReader::readVersion(st.installPath);
+    } else if (st.spec.detector == VersionDetector::SelfApp) {
+        if (!metaTag.isEmpty()) {
+            detectedVer = Version::normalize(metaTag);
+        } else {
+            // If running directly from this install directory, trust compiled-in version
+            const QString expectedBin = canonicalOrAbsolute(dir.filePath(st.spec.binaryRelPath));
+            const QString runningBin = canonicalOrAbsolute(QCoreApplication::applicationFilePath());
+            if (expectedBin == runningBin) {
+                detectedVer = QStringLiteral(FROG_TARBALL_VERSION);
+            }
+        }
+    }
+
+    if (!detectedVer.has_value() && !metaTag.isEmpty()) {
+        detectedVer = Version::normalize(metaTag);
+    }
+
+    const QString binPath = dir.filePath(st.spec.binaryRelPath);
+    st.installed = detectedVer.has_value() || QFileInfo::exists(binPath);
+    st.installedVersion = detectedVer.value_or(QString());
+    st.installedTag = metaTag;
+
+    if (!st.installedVersion.isEmpty()) {
+        st.installedIsPreRelease = Version::isPreReleaseTag(st.installedVersion);
+    } else if (!metaTag.isEmpty()) {
+        st.installedIsPreRelease = Version::isPreReleaseTag(metaTag);
+    } else {
+        st.installedIsPreRelease = (metaChannel == QStringLiteral("prerelease"));
+    }
+}
+
+void AppManager::refreshCompatToolLocalState(AppState& st) {
+    st.installed = false;
+    st.installedVersion.clear();
+    st.installedIsPreRelease = false;
+    st.installedTag.clear();
+    st.installPath.clear();
+    st.managedCompatPaths.clear();
+
+    const QDir compatDir(m_paths.compatToolsDir);
+    if (!compatDir.exists() || st.spec.compatFolderRegex.isEmpty()) {
+        return;
+    }
+
+    const QRegularExpression folderRe(st.spec.compatFolderRegex);
+    const QStringList entries = compatDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+
+    struct FoundTool {
+        QString fullPath;
+        QString versionStr;
+        QString tag;
+        bool isPre = false;
+    };
+    QVector<FoundTool> found;
+
+    for (const QString& folder : entries) {
+        if (!folderRe.match(folder).hasMatch()) {
+            continue;
+        }
+        const QString fullPath = compatDir.filePath(folder);
+        if (!QFileInfo::exists(QDir(fullPath).filePath(st.spec.binaryRelPath))) {
+            continue;
+        }
+
+        st.managedCompatPaths.push_back(fullPath);
+
+        QString metaChannel;
+        const QString metaTag = readMetadataTag(fullPath, &metaChannel);
+        const auto verFile = readProtonVersionFile(fullPath);
+
+        FoundTool ft;
+        ft.fullPath = fullPath;
+        ft.tag = metaTag;
+        if (!metaTag.isEmpty()) {
+            ft.versionStr = metaTag;
+            ft.isPre = (metaChannel == QStringLiteral("prerelease")) ||
+                       Version::isPreReleaseTag(metaTag);
+        } else if (verFile.has_value()) {
+            ft.versionStr = *verFile;
+            ft.isPre = Version::isPreReleaseTag(*verFile) || looksLikeGitNightlySuffix(*verFile);
+        } else {
+            ft.versionStr = folder;
+            ft.isPre = Version::isPreReleaseTag(folder) || looksLikeGitNightlySuffix(folder);
+        }
+        found.push_back(std::move(ft));
+    }
+
+    if (found.isEmpty()) {
+        return;
+    }
+
+    const FoundTool* best = &found.first();
+    for (qsizetype i = 1; i < found.size(); ++i) {
+        const auto cmp = Version::compare(found[i].versionStr, best->versionStr);
+        if (cmp == VersionCompare::Newer ||
+            (cmp == VersionCompare::Unknown && found[i].fullPath > best->fullPath)) {
+            best = &found[i];
+        }
+    }
+
+    st.installed = true;
+    st.installPath = best->fullPath;
+    st.installedVersion = best->versionStr;
+    st.installedTag = best->tag;
+    st.installedIsPreRelease = best->isPre;
+}
+
+void AppManager::refreshLocalStates() {
+    for (auto& st : m_states) {
+        refreshLocalState(st);
+        emit appStateChanged(st.spec.id);
+    }
+}
+
+QString AppManager::cachedIconPathFor(const QString& appId) const {
+    const AppState* st = stateFor(appId);
+    if (!st) {
+        return {};
+    }
+    if (!st->spec.desktop.embeddedIconPath.isEmpty()) {
+        return st->spec.desktop.embeddedIconPath;
+    }
+
+    const QDir cacheDir(m_paths.cachedCardIconDir());
+    for (const QString& ext : {QStringLiteral("svg"), QStringLiteral("png")}) {
+        const QString p = cacheDir.filePath(QStringLiteral("%1.%2").arg(appId, ext));
+        if (QFile::exists(p)) {
+            return p;
+        }
+    }
+    return {};
+}
+
+void AppManager::fetchCardIcons() {
+    const QString cacheDirPath = m_paths.cachedCardIconDir();
+    QDir().mkpath(cacheDirPath);
+
+    for (const auto& st : m_states) {
+        if (!st.spec.desktop.embeddedIconPath.isEmpty() || st.spec.desktop.iconUrl.isEmpty()) {
+            continue;
+        }
+        const QString appId = st.spec.id;
+        if (!cachedIconPathFor(appId).isEmpty()) {
+            continue;
+        }
+
+        const QUrl url(st.spec.desktop.iconUrl);
+        const bool isSvg = st.spec.desktop.iconUrl.endsWith(QStringLiteral(".svg"), Qt::CaseInsensitive);
+        const QString destPath = QDir(cacheDirPath)
+                                     .filePath(QStringLiteral("%1.%2").arg(appId, isSvg ? QStringLiteral("svg")
+                                                                                        : QStringLiteral("png")));
+
+        QNetworkReply* reply = m_nam.get(makeDownloadRequest(url));
+        connect(reply, &QNetworkReply::finished, this, [this, reply, appId, destPath]() {
+            reply->deleteLater();
+            if (reply->error() != QNetworkReply::NoError) {
+                return;
+            }
+            const QByteArray data = reply->readAll();
+            if (data.isEmpty()) {
+                return;
+            }
+            QDir().mkpath(QFileInfo(destPath).absolutePath());
+            QSaveFile f(destPath);
+            if (f.open(QIODevice::WriteOnly | QIODevice::Truncate) &&
+                f.write(data) == data.size() &&
+                f.commit()) {
+                emit iconCached(appId);
+            }
+        });
+    }
+}
+
+void AppManager::checkAll() {
+    for (const auto& st : m_states) {
+        checkApp(st.spec.id);
+    }
+}
+
+void AppManager::checkApp(const QString& appId) {
+    AppState* st = mutableStateFor(appId);
+    if (!st || st->checking) {
+        return;
+    }
+
+    refreshLocalState(*st);
+    st->checking = true;
+    st->fetchError = false;
+    st->fetchErrorMessage.clear();
+    ++m_pendingChecks;
+    emit appStateChanged(appId);
+
+    const QString repo = st->spec.githubRepo;
+    const TagFilter filter{st->spec.stableTagRegex, st->spec.preReleaseTagRegex};
+
+    m_fetcher.fetchRepoReleases(repo, filter, [this, appId](RepoReleases res) {
+        AppState* s = mutableStateFor(appId);
+        if (s) {
+            s->checking = false;
+            if (!res.error.isEmpty()) {
+                s->fetchError = true;
+                s->fetchErrorMessage = res.error;
+            } else {
+                s->fetchError = false;
+                s->fetchErrorMessage.clear();
+                s->latestStable = res.stable;
+                s->latestPreRelease = s->spec.trackPreReleases ? res.preRelease : std::nullopt;
+            }
+            emit appStateChanged(appId);
+        }
+
+        --m_pendingChecks;
+        if (m_pendingChecks <= 0) {
+            m_pendingChecks = 0;
+            emit allChecksFinished();
+        }
+    });
+}
+
+void AppManager::updateApp(const QString& appId) {
+    const AppState* st = stateFor(appId);
+    if (!st) {
+        return;
+    }
+    if (!st->installed) {
+        emit operationFinished(appId, false, QStringLiteral("App is not installed"));
+        return;
+    }
+    const TargetChannel ch =
+        st->installedIsPreRelease ? TargetChannel::PreRelease : TargetChannel::Stable;
+    installOrSwitch(appId, ch);
+}
+
+void AppManager::installOrSwitch(const QString& appId, TargetChannel channel) {
+    AppState* st = mutableStateFor(appId);
+    if (!st) {
+        emit operationFinished(appId, false, QStringLiteral("Unknown app: %1").arg(appId));
+        return;
+    }
+    if (st->busy) {
+        return;
+    }
+
+    const auto& releaseOpt =
+        (channel == TargetChannel::PreRelease) ? st->latestPreRelease : st->latestStable;
+    if (!releaseOpt.has_value()) {
+        emit operationFinished(appId, false, QStringLiteral("No release available for selected channel"));
+        return;
+    }
+
+    // Refuse to replace files while the target application is running (skip own PID for self-update)
+    if (st->installed) {
+        const QStringList dirsToCheck =
+            (st->spec.kind == AppKind::SteamCompatTool) ? st->managedCompatPaths
+                                                        : QStringList{st->installPath};
+        for (const QString& d : dirsToCheck) {
+            const auto running = ProcessCheck::findRunningInDir(d, st->spec.isSelfApp);
+            if (!running.isEmpty()) {
+                const QString msg = QStringLiteral("%1 is currently running (PID %2). Close it before updating.")
+                                        .arg(st->spec.displayName)
+                                        .arg(running.first().pid);
+                st->lastError = msg;
+                emit appStateChanged(appId);
+                emit operationFinished(appId, false, msg);
+                return;
+            }
+        }
+    }
+
+    const ReleaseInfo release = *releaseOpt;
+    st->busy = true;
+    st->lastError.clear();
+    st->progressPercent = -1;
+    st->operationStatus = QStringLiteral("Finding tarball for %1...").arg(release.tag);
+
+    ActiveTask task;
+    m_activeTasks.insert(appId, task);
+    emit appStateChanged(appId);
+    emit logMessage(appId, st->operationStatus);
+
+    const QString repo = st->spec.githubRepo;
+    const QString regexStr = st->spec.assetRegex;
+
+    m_fetcher.fetchReleaseAssets(repo, release.tag, [this, appId, release, channel, regexStr](AssetsResult res) {
+        if (!m_activeTasks.contains(appId) || m_activeTasks[appId].cancelFlag->load()) {
+            finishOperation(appId, false, QStringLiteral("Cancelled"));
+            return;
+        }
+        if (!res.error.isEmpty()) {
+            finishOperation(appId, false, res.error);
+            return;
+        }
+
+        const QRegularExpression re(regexStr);
+        std::optional<ReleaseAsset> matched;
+        for (const auto& asset : res.assets) {
+            if (re.match(asset.fileName).hasMatch()) {
+                matched = asset;
+                break;
+            }
+        }
+
+        if (!matched.has_value()) {
+            finishOperation(appId, false,
+                            QStringLiteral("No matching Linux tarball asset found for %1").arg(release.tag));
+            return;
+        }
+
+        startDownload(appId, release, channel, *matched);
+    });
+}
+
+void AppManager::startDownload(const QString& appId,
+                               const ReleaseInfo& release,
+                               TargetChannel channel,
+                               const ReleaseAsset& asset) {
+    AppState* st = mutableStateFor(appId);
+    if (!st || !m_activeTasks.contains(appId)) {
+        return;
+    }
+
+    const QString parentDir = baseInstallParentDir(st->spec);
+    if (!QDir().mkpath(parentDir)) {
+        finishOperation(appId, false,
+                        QStringLiteral("Failed to create target directory: %1").arg(parentDir));
+        return;
+    }
+
+    const qint64 pid = static_cast<qint64>(::getpid());
+    const QString dlDir = QDir(parentDir)
+                              .filePath(QStringLiteral(".%1.download.%2").arg(st->spec.id).arg(pid));
+    removePathQuietly(dlDir);
+    if (!QDir().mkpath(dlDir)) {
+        finishOperation(appId, false, QStringLiteral("Failed to create download temp directory"));
+        return;
+    }
+
+    const QString archivePath = QDir(dlDir).filePath(asset.fileName);
+    auto outFile = std::make_shared<QFile>(archivePath);
+    if (!outFile->open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        removePathQuietly(dlDir);
+        finishOperation(appId, false,
+                        QStringLiteral("Failed to create '%1': %2").arg(archivePath, outFile->errorString()));
+        return;
+    }
+
+    auto hasher = std::make_shared<QCryptographicHash>(QCryptographicHash::Sha256);
+    auto writeFailed = std::make_shared<bool>(false);
+
+    st->operationStatus = QStringLiteral("Downloading %1...").arg(asset.fileName);
+    st->progressPercent = 0;
+    emit appStateChanged(appId);
+    emit logMessage(appId, QStringLiteral("Downloading %1").arg(asset.downloadUrl));
+
+    QNetworkReply* reply = m_nam.get(makeDownloadRequest(QUrl(asset.downloadUrl)));
+    m_activeTasks[appId].tempDownloadDir = dlDir;
+    m_activeTasks[appId].reply = reply;
+
+    connect(reply, &QNetworkReply::readyRead, this, [reply, outFile, hasher, writeFailed]() {
+        if (*writeFailed) {
+            return;
+        }
+        const QByteArray chunk = reply->readAll();
+        if (chunk.isEmpty()) {
+            return;
+        }
+        hasher->addData(chunk);
+        if (outFile->write(chunk) != chunk.size()) {
+            *writeFailed = true;
+            reply->abort();
+        }
+    });
+
+    connect(reply, &QNetworkReply::downloadProgress, this,
+            [this, appId, fileName = asset.fileName](qint64 received, qint64 total) {
+                AppState* s = mutableStateFor(appId);
+                if (!s || !s->busy) {
+                    return;
+                }
+                if (total > 0) {
+                    s->progressPercent = static_cast<int>((received * 100) / total);
+                    s->operationStatus = QStringLiteral("Downloading %1 (%2 / %3)")
+                                             .arg(fileName, formatBytes(received), formatBytes(total));
+                } else {
+                    s->progressPercent = -1;
+                    s->operationStatus =
+                        QStringLiteral("Downloading %1 (%2)").arg(fileName, formatBytes(received));
+                }
+                emit appStateChanged(appId);
+            });
+
+    connect(reply, &QNetworkReply::finished, this,
+            [this, appId, release, channel, asset, archivePath, reply, outFile, hasher, writeFailed]() {
+                reply->deleteLater();
+
+                if (!*writeFailed && reply->bytesAvailable() > 0) {
+                    const QByteArray rest = reply->readAll();
+                    hasher->addData(rest);
+                    if (outFile->write(rest) != rest.size()) {
+                        *writeFailed = true;
+                    }
+                }
+                outFile->flush();
+                outFile->close();
+
+                if (!m_activeTasks.contains(appId) || m_activeTasks[appId].cancelFlag->load()) {
+                    finishOperation(appId, false, QStringLiteral("Download cancelled"));
+                    return;
+                }
+                m_activeTasks[appId].reply = nullptr;
+
+                if (*writeFailed) {
+                    finishOperation(appId, false,
+                                    QStringLiteral("Disk write failed: %1").arg(outFile->errorString()));
+                    return;
+                }
+
+                if (reply->error() != QNetworkReply::NoError) {
+                    finishOperation(appId, false,
+                                    QStringLiteral("Download failed: %1").arg(reply->errorString()));
+                    return;
+                }
+
+                if (!asset.sha256.isEmpty()) {
+                    const QString actualSha = QString::fromLatin1(hasher->result().toHex()).toLower();
+                    if (actualSha != asset.sha256) {
+                        finishOperation(
+                            appId, false,
+                            QStringLiteral("SHA-256 mismatch (expected %1..., got %2...)")
+                                .arg(asset.sha256.left(12), actualSha.left(12)));
+                        return;
+                    }
+                    emit logMessage(appId, QStringLiteral("SHA-256 verified (%1...)").arg(actualSha.left(12)));
+                }
+
+                startExtraction(appId, release, channel, asset, archivePath);
+            });
+}
+
+void AppManager::startExtraction(const QString& appId,
+                                 const ReleaseInfo& release,
+                                 TargetChannel channel,
+                                 const ReleaseAsset& asset,
+                                 const QString& archivePath) {
+    AppState* st = mutableStateFor(appId);
+    if (!st || !m_activeTasks.contains(appId)) {
+        return;
+    }
+
+    const QString parentDir = baseInstallParentDir(st->spec);
+    const qint64 pid = static_cast<qint64>(::getpid());
+    const QString stagingDir = QDir(parentDir)
+                                   .filePath(QStringLiteral(".%1.staging.%2").arg(st->spec.id).arg(pid));
+    removePathQuietly(stagingDir);
+    m_activeTasks[appId].tempStagingDir = stagingDir;
+
+    st->operationStatus = QStringLiteral("Extracting %1...").arg(asset.fileName);
+    st->progressPercent = -1;
+    emit appStateChanged(appId);
+    emit logMessage(appId, st->operationStatus);
+
+    const auto cancelFlag = m_activeTasks[appId].cancelFlag;
+
+    auto* watcher = new QFutureWatcher<ExtractResult>(this);
+    connect(watcher, &QFutureWatcher<ExtractResult>::finished, this,
+            [this, watcher, appId, release, channel, asset, stagingDir]() {
+                const ExtractResult res = watcher->result();
+                watcher->deleteLater();
+
+                if (!m_activeTasks.contains(appId) || m_activeTasks[appId].cancelFlag->load()) {
+                    finishOperation(appId, false, QStringLiteral("Extraction cancelled"));
+                    return;
+                }
+                if (!res.ok) {
+                    finishOperation(appId, false, res.error);
+                    return;
+                }
+
+                emit logMessage(appId, QStringLiteral("Extracted %1 entries (top-level '%2')")
+                                           .arg(res.entriesExtracted)
+                                           .arg(res.strippedPrefix));
+                finalizeInstall(appId, release, channel, asset, stagingDir, res.strippedPrefix);
+            });
+
+    QFuture<ExtractResult> fut = QtConcurrent::run([archivePath, stagingDir, cancelFlag]() {
+        return ArchiveExtractor::extract(archivePath, stagingDir, true, cancelFlag.get());
+    });
+    m_activeTasks[appId].extractFuture = fut;
+    watcher->setFuture(fut);
+}
+
+bool AppManager::swapDirectoriesAtomically(const QString& stagingDir,
+                                           const QString& targetDir,
+                                           QString* errorOut) {
+    namespace fs = std::filesystem;
+    const fs::path staging(stagingDir.toStdString());
+    const fs::path target(targetDir.toStdString());
+    const fs::path backup = target.parent_path() / ("." + target.filename().string() + ".backup");
+
+    std::error_code ec;
+    const bool hadExisting = fs::exists(target, ec);
+    if (ec) {
+        if (errorOut) *errorOut = QStringLiteral("Failed checking target directory: %1").arg(QString::fromStdString(ec.message()));
+        return false;
+    }
+
+    if (hadExisting) {
+        if (fs::exists(backup, ec)) {
+            fs::remove_all(backup, ec);
+        }
+        fs::rename(target, backup, ec);
+        if (ec) {
+            if (errorOut) {
+                *errorOut = QStringLiteral("Failed moving existing install to backup: %1")
+                                .arg(QString::fromStdString(ec.message()));
+            }
+            return false;
+        }
+    }
+
+    fs::rename(staging, target, ec);
+    if (ec) {
+        const QString swapErr = QStringLiteral("Failed moving staged install into place: %1")
+                                    .arg(QString::fromStdString(ec.message()));
+        if (hadExisting) {
+            std::error_code rbEc;
+            fs::rename(backup, target, rbEc);
+            if (rbEc && errorOut) {
+                *errorOut = swapErr + QStringLiteral(" (rollback also failed: %1)")
+                                          .arg(QString::fromStdString(rbEc.message()));
+                return false;
+            }
+        }
+        if (errorOut) *errorOut = swapErr;
+        return false;
+    }
+
+    if (hadExisting) {
+        fs::remove_all(backup, ec);
+    }
+    return true;
+}
+
+void AppManager::finalizeInstall(const QString& appId,
+                                 const ReleaseInfo& release,
+                                 TargetChannel channel,
+                                 const ReleaseAsset& asset,
+                                 const QString& stagingDir,
+                                 const QString& extractedTopLevelDir) {
+    AppState* st = mutableStateFor(appId);
+    if (!st) {
+        return;
+    }
+
+    const QFileInfo binInfo(QDir(stagingDir).filePath(st->spec.binaryRelPath));
+    if (!binInfo.exists() || !binInfo.isFile()) {
+        finishOperation(appId, false,
+                        QStringLiteral("Extracted archive is missing expected binary '%1'")
+                            .arg(st->spec.binaryRelPath));
+        return;
+    }
+    if (!binInfo.isExecutable()) {
+        QFile::setPermissions(binInfo.absoluteFilePath(),
+                              binInfo.permissions() | QFileDevice::ExeOwner | QFileDevice::ExeGroup |
+                                  QFileDevice::ExeOther);
+    }
+
+    if (st->spec.detector == VersionDetector::ElectronAsar) {
+        QString asarErr;
+        if (!AsarReader::readVersion(stagingDir, &asarErr).has_value()) {
+            finishOperation(appId, false,
+                            QStringLiteral("Staged app verification failed: %1").arg(asarErr));
+            return;
+        }
+    } else if (st->spec.kind == AppKind::SteamCompatTool) {
+        if (!QFile::exists(QDir(stagingDir).filePath(QStringLiteral("compatibilitytool.vdf"))) ||
+            !QFile::exists(QDir(stagingDir).filePath(QStringLiteral("toolmanifest.vdf")))) {
+            finishOperation(appId, false,
+                            QStringLiteral("Staged Proton archive is missing Steam VDF manifests"));
+            return;
+        }
+    }
+
+    QString metaErr;
+    if (!writeMetadata(stagingDir, st->spec, release.tag, channel, asset.fileName, asset.sha256, &metaErr)) {
+        finishOperation(appId, false, metaErr);
+        return;
+    }
+
+    QString targetPath;
+    if (st->spec.kind == AppKind::SteamCompatTool) {
+        QString folderName = extractedTopLevelDir.trimmed();
+        if (folderName.isEmpty() || folderName.contains(QLatin1Char('/')) ||
+            folderName == QStringLiteral(".") || folderName == QStringLiteral("..")) {
+            folderName = release.tag;
+        }
+        targetPath = m_paths.compatToolInstallDir(folderName);
+    } else {
+        targetPath = m_paths.appInstallDir(st->spec.installFolder);
+    }
+
+    const QStringList dirsToCheck =
+        (st->spec.kind == AppKind::SteamCompatTool) ? st->managedCompatPaths
+                                                    : QStringList{targetPath};
+    for (const QString& d : dirsToCheck) {
+        const auto running = ProcessCheck::findRunningInDir(d, st->spec.isSelfApp);
+        if (!running.isEmpty()) {
+            finishOperation(
+                appId, false,
+                QStringLiteral("%1 was started during download (PID %2). Close it and try again.")
+                    .arg(st->spec.displayName)
+                    .arg(running.first().pid));
+            return;
+        }
+    }
+
+    st->operationStatus = QStringLiteral("Installing %1...").arg(release.tag);
+    emit appStateChanged(appId);
+
+    const QStringList previousCompatPaths = st->managedCompatPaths;
+    const bool isSelf = st->spec.isSelfApp;
+    const QString newBinPath = QDir(targetPath).filePath(st->spec.binaryRelPath);
+
+    QString swapErr;
+    if (!swapDirectoriesAtomically(stagingDir, targetPath, &swapErr)) {
+        finishOperation(appId, false, swapErr);
+        return;
+    }
+    if (m_activeTasks.contains(appId)) {
+        m_activeTasks[appId].tempStagingDir.clear();
+    }
+
+    if (st->spec.kind == AppKind::SteamCompatTool) {
+        for (const QString& oldPath : previousCompatPaths) {
+            if (oldPath != targetPath) {
+                removePathQuietly(oldPath);
+            }
+        }
+        finishOperation(appId, true,
+                        QStringLiteral("Installed %1 (%2) into compatibilitytools.d")
+                            .arg(st->spec.displayName, QFileInfo(targetPath).fileName()));
+        return;
+    }
+
+    // DesktopApp integration (.desktop + SVG icon)
+    QString desktopErr;
+    if (!DesktopIntegration::installDesktopEntry(st->spec, m_paths, &desktopErr)) {
+        finishOperation(appId, false,
+                        QStringLiteral("App installed, but desktop entry failed: %1").arg(desktopErr));
+        return;
+    }
+
+    // For Frog Tarball itself, prefer the SVG bundled inside the new tarball or embedded resource
+    if (isSelf) {
+        QByteArray svgBytes;
+        QFile bundledSvg(QDir(targetPath).filePath(QStringLiteral("frog-tarball.svg")));
+        if (bundledSvg.open(QIODevice::ReadOnly)) {
+            svgBytes = bundledSvg.readAll();
+        } else {
+            QFile resSvg(st->spec.desktop.embeddedIconPath);
+            if (resSvg.open(QIODevice::ReadOnly)) {
+                svgBytes = resSvg.readAll();
+            }
+        }
+        if (!svgBytes.isEmpty()) {
+            DesktopIntegration::installIcon(st->spec, m_paths, svgBytes);
+        }
+        DesktopIntegration::refreshDesktopCaches(m_paths);
+        finishOperation(appId, true,
+                        QStringLiteral("Installed %1 %2").arg(st->spec.displayName, release.tag));
+        emit selfUpdateCompleted(newBinPath, release.tag);
+        return;
+    }
+
+    const QString iconUrl = st->spec.desktop.iconUrl;
+    if (!iconUrl.isEmpty()) {
+        st->operationStatus = QStringLiteral("Integrating desktop icon...");
+        emit appStateChanged(appId);
+
+        QNetworkReply* iconReply = m_nam.get(makeDownloadRequest(QUrl(iconUrl)));
+        if (m_activeTasks.contains(appId)) {
+            m_activeTasks[appId].reply = iconReply;
+        }
+
+        connect(iconReply, &QNetworkReply::finished, this, [this, appId, release, iconReply]() {
+            iconReply->deleteLater();
+            if (m_activeTasks.contains(appId)) {
+                m_activeTasks[appId].reply = nullptr;
+            }
+            AppState* s = mutableStateFor(appId);
+            if (!s) {
+                return;
+            }
+            if (iconReply->error() == QNetworkReply::NoError) {
+                const QByteArray svg = iconReply->readAll();
+                QString iconErr;
+                if (!DesktopIntegration::installIcon(s->spec, m_paths, svg, &iconErr)) {
+                    emit logMessage(appId, QStringLiteral("Warning: icon install failed: %1").arg(iconErr));
+                }
+            } else {
+                emit logMessage(appId,
+                                QStringLiteral("Warning: could not download icon: %1")
+                                    .arg(iconReply->errorString()));
+            }
+
+            DesktopIntegration::refreshDesktopCaches(m_paths);
+            finishOperation(appId, true,
+                            QStringLiteral("Installed %1 %2").arg(s->spec.displayName, release.tag));
+        });
+        return;
+    }
+
+    DesktopIntegration::refreshDesktopCaches(m_paths);
+    finishOperation(appId, true,
+                    QStringLiteral("Installed %1 %2").arg(st->spec.displayName, release.tag));
+}
+
+void AppManager::cancelOperation(const QString& appId) {
+    if (!m_activeTasks.contains(appId)) {
+        return;
+    }
+    auto& task = m_activeTasks[appId];
+    if (task.cancelFlag) {
+        task.cancelFlag->store(true);
+    }
+    if (task.reply) {
+        task.reply->abort();
+    }
+}
+
+void AppManager::uninstallApp(const QString& appId) {
+    AppState* st = mutableStateFor(appId);
+    if (!st || st->busy) {
+        return;
+    }
+    if (!st->installed) {
+        emit operationFinished(appId, false, QStringLiteral("App is not installed"));
+        return;
+    }
+
+    const QStringList pathsToRemove =
+        (st->spec.kind == AppKind::SteamCompatTool) ? st->managedCompatPaths
+                                                    : QStringList{st->installPath};
+
+    for (const QString& p : pathsToRemove) {
+        const auto running = ProcessCheck::findRunningInDir(p, st->spec.isSelfApp);
+        if (!running.isEmpty()) {
+            const QString msg = QStringLiteral("%1 is currently running (PID %2). Close it before uninstalling.")
+                                    .arg(st->spec.displayName)
+                                    .arg(running.first().pid);
+            st->lastError = msg;
+            emit appStateChanged(appId);
+            emit operationFinished(appId, false, msg);
+            return;
+        }
+    }
+
+    st->busy = true;
+    st->operationStatus = QStringLiteral("Uninstalling...");
+    emit appStateChanged(appId);
+
+    for (const QString& p : pathsToRemove) {
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(p.toStdString()), ec);
+        if (ec) {
+            finishOperation(appId, false,
+                            QStringLiteral("Failed to remove '%1': %2")
+                                .arg(p, QString::fromStdString(ec.message())));
+            return;
+        }
+    }
+
+    if (st->spec.kind == AppKind::DesktopApp) {
+        QString desktopErr;
+        DesktopIntegration::removeIntegration(st->spec, m_paths, &desktopErr);
+        DesktopIntegration::refreshDesktopCaches(m_paths);
+    }
+
+    finishOperation(appId, true, QStringLiteral("Uninstalled %1").arg(st->spec.displayName));
+}
+
+QStringList AppManager::collectCleanTargets(const QString& appId) const {
+    const AppState* st = stateFor(appId);
+    if (!st) {
+        return {};
+    }
+
+    QStringList targets;
+    auto addIfExists = [&targets](const QString& path) {
+        if (!path.isEmpty() && QFileInfo::exists(path) && !targets.contains(path)) {
+            targets.push_back(path);
+        }
+    };
+
+    if (st->spec.kind == AppKind::SteamCompatTool) {
+        for (const QString& p : st->managedCompatPaths) {
+            addIfExists(p);
+        }
+    } else {
+        addIfExists(m_paths.appInstallDir(st->spec.installFolder));
+        if (!st->spec.desktop.desktopFileName.isEmpty()) {
+            addIfExists(m_paths.desktopFilePath(st->spec.desktop.desktopFileName));
+        }
+        if (!st->spec.desktop.iconName.isEmpty()) {
+            addIfExists(m_paths.scalableIconPath(st->spec.desktop.iconName));
+        }
+    }
+
+    for (const QString& rel : st->spec.clean.configRelPaths) {
+        addIfExists(QDir(m_paths.configBaseDir).filePath(rel));
+    }
+    for (const QString& rel : st->spec.clean.cacheRelPaths) {
+        addIfExists(QDir(m_paths.cacheBaseDir).filePath(rel));
+    }
+    for (const QString& rel : st->spec.clean.stateRelPaths) {
+        addIfExists(QDir(m_paths.stateBaseDir).filePath(rel));
+    }
+
+    return targets;
+}
+
+void AppManager::cleanApp(const QString& appId) {
+    AppState* st = mutableStateFor(appId);
+    if (!st || st->busy) {
+        return;
+    }
+
+    const QStringList targets = collectCleanTargets(appId);
+    if (targets.isEmpty()) {
+        emit operationFinished(appId, true,
+                               QStringLiteral("Nothing to clean for %1").arg(st->spec.displayName));
+        return;
+    }
+
+    const QStringList procDirs =
+        (st->spec.kind == AppKind::SteamCompatTool) ? st->managedCompatPaths
+                                                    : QStringList{m_paths.appInstallDir(st->spec.installFolder)};
+    for (const QString& p : procDirs) {
+        const auto running = ProcessCheck::findRunningInDir(p, st->spec.isSelfApp);
+        if (!running.isEmpty()) {
+            const QString msg = QStringLiteral("%1 is currently running (PID %2). Close it before cleaning.")
+                                    .arg(st->spec.displayName)
+                                    .arg(running.first().pid);
+            st->lastError = msg;
+            emit appStateChanged(appId);
+            emit operationFinished(appId, false, msg);
+            return;
+        }
+    }
+
+    st->busy = true;
+    st->operationStatus = QStringLiteral("Cleaning all files...");
+    emit appStateChanged(appId);
+
+    for (const QString& path : targets) {
+        std::error_code ec;
+        std::filesystem::remove_all(std::filesystem::path(path.toStdString()), ec);
+        if (ec) {
+            finishOperation(appId, false,
+                            QStringLiteral("Failed to remove '%1': %2")
+                                .arg(path, QString::fromStdString(ec.message())));
+            return;
+        }
+    }
+
+    if (st->spec.kind == AppKind::DesktopApp) {
+        DesktopIntegration::refreshDesktopCaches(m_paths);
+    }
+
+    finishOperation(appId, true,
+                    QStringLiteral("Cleaned %1 (%2 item(s) removed)")
+                        .arg(st->spec.displayName)
+                        .arg(targets.size()));
+}
+
+bool AppManager::needsSelfIntegration(QString* reasonOut) const {
+    const auto selfSpec = AppRegistry::findById(QStringLiteral("frog-tarball"));
+    if (!selfSpec.has_value()) {
+        return false;
+    }
+
+    const QString expectedDir = m_paths.appInstallDir(selfSpec->installFolder);
+    const QString expectedBin = canonicalOrAbsolute(QDir(expectedDir).filePath(selfSpec->binaryRelPath));
+    const QString runningBin = canonicalOrAbsolute(QCoreApplication::applicationFilePath());
+
+    if (!QFileInfo::exists(expectedBin)) {
+        if (reasonOut) {
+            *reasonOut = QStringLiteral("Frog Tarball is not installed in %1 yet.").arg(expectedDir);
+        }
+        return true;
+    }
+
+    if (runningBin != expectedBin) {
+        if (reasonOut) {
+            *reasonOut = QStringLiteral("Frog Tarball is running from %1 instead of %2.")
+                             .arg(QFileInfo(runningBin).absolutePath(), expectedDir);
+        }
+        return true;
+    }
+
+    const QString desktopPath = m_paths.desktopFilePath(selfSpec->desktop.desktopFileName);
+    const QString iconPath = m_paths.scalableIconPath(selfSpec->desktop.iconName);
+    if (!QFile::exists(desktopPath) || !QFile::exists(iconPath)) {
+        if (reasonOut) {
+            *reasonOut = QStringLiteral("Desktop entry or icon for Frog Tarball is missing.");
+        }
+        return true;
+    }
+
+    QFile df(desktopPath);
+    if (df.open(QIODevice::ReadOnly)) {
+        const QString content = QString::fromUtf8(df.readAll());
+        const QString expectedExec = QStringLiteral("Exec=%1").arg(QDir(expectedDir).filePath(selfSpec->binaryRelPath));
+        if (!content.contains(expectedExec)) {
+            if (reasonOut) {
+                *reasonOut = QStringLiteral("Frog Tarball's .desktop entry points to an outdated path.");
+            }
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool AppManager::installSelfFromRunningBinary(QString* installedBinPathOut, QString* errorOut) {
+    const auto selfSpec = AppRegistry::findById(QStringLiteral("frog-tarball"));
+    if (!selfSpec.has_value()) {
+        if (errorOut) *errorOut = QStringLiteral("Internal error: self app spec missing");
+        return false;
+    }
+
+    const QString runningBin = QCoreApplication::applicationFilePath();
+    if (!QFileInfo::exists(runningBin)) {
+        if (errorOut) *errorOut = QStringLiteral("Cannot locate running Frog Tarball executable");
+        return false;
+    }
+
+    if (!QDir().mkpath(m_paths.appsDir)) {
+        if (errorOut) *errorOut = QStringLiteral("Failed to create apps directory: %1").arg(m_paths.appsDir);
+        return false;
+    }
+
+    const QString targetDir = m_paths.appInstallDir(selfSpec->installFolder);
+    const QString targetBin = QDir(targetDir).filePath(selfSpec->binaryRelPath);
+
+    const bool alreadyInPlace = (canonicalOrAbsolute(runningBin) == canonicalOrAbsolute(targetBin));
+    if (!alreadyInPlace) {
+        const qint64 pid = static_cast<qint64>(::getpid());
+        const QString stagingDir =
+            QDir(m_paths.appsDir).filePath(QStringLiteral(".%1.staging.%2").arg(selfSpec->id).arg(pid));
+        removePathQuietly(stagingDir);
+        if (!QDir().mkpath(stagingDir)) {
+            if (errorOut) *errorOut = QStringLiteral("Failed to create staging directory");
+            return false;
+        }
+
+        const QString stagedBin = QDir(stagingDir).filePath(selfSpec->binaryRelPath);
+        if (!QFile::copy(runningBin, stagedBin)) {
+            removePathQuietly(stagingDir);
+            if (errorOut) *errorOut = QStringLiteral("Failed to copy executable to staging directory");
+            return false;
+        }
+        QFile::setPermissions(stagedBin, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner |
+                                             QFileDevice::ReadGroup | QFileDevice::ExeGroup |
+                                             QFileDevice::ReadOther | QFileDevice::ExeOther);
+
+        const QString currentVer = QStringLiteral("v" FROG_TARBALL_VERSION);
+        const TargetChannel ch = Version::isPreReleaseTag(currentVer) ? TargetChannel::PreRelease
+                                                                      : TargetChannel::Stable;
+        if (!writeMetadata(stagingDir, *selfSpec, currentVer, ch, QString(), QString(), errorOut)) {
+            removePathQuietly(stagingDir);
+            return false;
+        }
+
+        if (!swapDirectoriesAtomically(stagingDir, targetDir, errorOut)) {
+            removePathQuietly(stagingDir);
+            return false;
+        }
+    } else {
+        // Ensure metadata file exists even when already in place
+        if (readMetadataTag(targetDir).isEmpty()) {
+            const QString currentVer = QStringLiteral("v" FROG_TARBALL_VERSION);
+            const TargetChannel ch = Version::isPreReleaseTag(currentVer) ? TargetChannel::PreRelease
+                                                                          : TargetChannel::Stable;
+            writeMetadata(targetDir, *selfSpec, currentVer, ch, QString(), QString(), nullptr);
+        }
+    }
+
+    if (!DesktopIntegration::installDesktopEntry(*selfSpec, m_paths, errorOut)) {
+        return false;
+    }
+
+    QFile resSvg(selfSpec->desktop.embeddedIconPath);
+    if (resSvg.open(QIODevice::ReadOnly)) {
+        if (!DesktopIntegration::installIcon(*selfSpec, m_paths, resSvg.readAll(), errorOut)) {
+            return false;
+        }
+    }
+
+    DesktopIntegration::refreshDesktopCaches(m_paths);
+    refreshLocalStates();
+
+    if (installedBinPathOut) {
+        *installedBinPathOut = targetBin;
+    }
+    return true;
+}
+
+void AppManager::cleanupTaskDirs(const ActiveTask& task) {
+    removePathQuietly(task.tempDownloadDir);
+    removePathQuietly(task.tempStagingDir);
+}
+
+void AppManager::finishOperation(const QString& appId, bool success, const QString& message) {
+    if (m_activeTasks.contains(appId)) {
+        cleanupTaskDirs(m_activeTasks.value(appId));
+        m_activeTasks.remove(appId);
+    }
+
+    if (AppState* st = mutableStateFor(appId)) {
+        st->busy = false;
+        st->operationStatus.clear();
+        st->progressPercent = -1;
+        st->lastError = success ? QString() : message;
+        refreshLocalState(*st);
+        emit appStateChanged(appId);
+    }
+
+    emit logMessage(appId, message);
+    emit operationFinished(appId, success, message);
+}
+
+} // namespace tu

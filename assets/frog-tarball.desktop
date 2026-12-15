@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=Frog Tarball
+Comment=Manage GitHub tarball desktop apps and Steam Proton builds
+Exec=frog-tarball
+Terminal=false
+SingleMainWindow=true
+Type=Application
+Icon=frog-tarball
+StartupWMClass=frog-tarball
+Categories=System;Utility;PackageManager;

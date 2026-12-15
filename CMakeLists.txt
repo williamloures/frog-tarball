@@ -1,0 +1,108 @@
+cmake_minimum_required(VERSION 3.21)
+project(frog-tarball VERSION 0.1.0 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(CMAKE_AUTOMOC ON)
+set(CMAKE_AUTORCC ON)
+set(CMAKE_AUTOUIC ON)
+
+find_package(Qt6 REQUIRED COMPONENTS
+    Core
+    Gui
+    Widgets
+    Network
+    Xml
+    Concurrent
+    Svg
+)
+find_package(Qt6 OPTIONAL_COMPONENTS Test)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LIBARCHIVE REQUIRED IMPORTED_TARGET libarchive)
+
+add_library(frog_tarball_core STATIC
+    src/core/Version.h
+    src/core/Version.cpp
+    src/core/Paths.h
+    src/core/Paths.cpp
+    src/core/AsarReader.h
+    src/core/AsarReader.cpp
+    src/core/AppRegistry.h
+    src/core/AppRegistry.cpp
+    src/core/ReleaseFetcher.h
+    src/core/ReleaseFetcher.cpp
+    src/core/ArchiveExtractor.h
+    src/core/ArchiveExtractor.cpp
+    src/core/ProcessCheck.h
+    src/core/ProcessCheck.cpp
+    src/core/DesktopIntegration.h
+    src/core/DesktopIntegration.cpp
+    src/core/AppManager.h
+    src/core/AppManager.cpp
+)
+
+target_include_directories(frog_tarball_core PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+
+set(FROG_TARBALL_VERSION_STRING "${PROJECT_VERSION}" CACHE STRING "Override display version")
+
+target_compile_definitions(frog_tarball_core PUBLIC
+    FROG_TARBALL_VERSION="${FROG_TARBALL_VERSION_STRING}"
+)
+
+target_link_libraries(frog_tarball_core PUBLIC
+    Qt6::Core
+    Qt6::Network
+    Qt6::Xml
+    Qt6::Concurrent
+    PkgConfig::LIBARCHIVE
+)
+
+target_compile_options(frog_tarball_core PRIVATE
+    -Wall -Wextra -Wpedantic
+)
+
+add_executable(frog-tarball
+    src/main.cpp
+    src/gui/AppCardWidget.h
+    src/gui/AppCardWidget.cpp
+    src/gui/SettingsDialog.h
+    src/gui/SettingsDialog.cpp
+    src/gui/MainWindow.h
+    src/gui/MainWindow.cpp
+    assets/resources.qrc
+)
+
+target_link_libraries(frog-tarball PRIVATE
+    frog_tarball_core
+    Qt6::Gui
+    Qt6::Widgets
+    Qt6::Svg
+)
+
+target_compile_options(frog-tarball PRIVATE
+    -Wall -Wextra -Wpedantic
+)
+
+include(GNUInstallDirs)
+install(TARGETS frog-tarball RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+install(FILES assets/frog-tarball.desktop
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)
+install(FILES assets/frog-tarball.svg
+        DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps)
+
+if(Qt6Test_FOUND)
+    enable_testing()
+    add_executable(test_core tests/test_core.cpp)
+    target_link_libraries(test_core PRIVATE
+        frog_tarball_core
+        Qt6::Test
+    )
+    target_compile_options(test_core PRIVATE
+        -Wall -Wextra -Wpedantic
+    )
+    add_test(NAME test_core COMMAND test_core)
+endif()

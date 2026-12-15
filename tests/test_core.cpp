@@ -1,0 +1,452 @@
+#include "core/AppManager.h"
+#include "core/AppRegistry.h"
+#include "core/ArchiveExtractor.h"
+#include "core/AsarReader.h"
+#include "core/DesktopIntegration.h"
+#include "core/Paths.h"
+#include "core/ReleaseFetcher.h"
+#include "core/Version.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QRegularExpression>
+#include <QTemporaryDir>
+#include <QtEndian>
+#include <QtTest/QtTest>
+#include <archive.h>
+#include <archive_entry.h>
+
+using namespace tu;
+
+namespace {
+
+bool writeSyntheticAsar(const QString& asarPath, const QByteArray& pkgJsonBytes) {
+    QJsonObject pkgMeta;
+    pkgMeta.insert(QStringLiteral("size"), pkgJsonBytes.size());
+    pkgMeta.insert(QStringLiteral("offset"), QStringLiteral("0"));
+
+    QJsonObject files;
+    files.insert(QStringLiteral("package.json"), pkgMeta);
+
+    QJsonObject header;
+    header.insert(QStringLiteral("files"), files);
+
+    QByteArray jsonBytes = QJsonDocument(header).toJson(QJsonDocument::Compact);
+    const quint32 jsonSize = static_cast<quint32>(jsonBytes.size());
+    const quint32 padLen = (4U - (jsonSize % 4U)) % 4U;
+    jsonBytes.append(static_cast<qsizetype>(padLen), '\0');
+
+    const quint32 pickleSize = 4U + static_cast<quint32>(jsonBytes.size());
+    const quint32 headerSize = 4U + pickleSize;
+
+    QByteArray buf;
+    buf.resize(16);
+    qToLittleEndian<quint32>(4U, reinterpret_cast<uchar*>(buf.data() + 0));
+    qToLittleEndian<quint32>(headerSize, reinterpret_cast<uchar*>(buf.data() + 4));
+    qToLittleEndian<quint32>(pickleSize, reinterpret_cast<uchar*>(buf.data() + 8));
+    qToLittleEndian<quint32>(jsonSize, reinterpret_cast<uchar*>(buf.data() + 12));
+    buf.append(jsonBytes);
+    buf.append(pkgJsonBytes);
+
+    QDir().mkpath(QFileInfo(asarPath).absolutePath());
+    QFile f(asarPath);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return false;
+    }
+    return f.write(buf) == buf.size();
+}
+
+struct TarEntrySpec {
+    QString path;
+    QByteArray content;
+    mode_t mode = AE_IFREG | 0644;
+    QString symlinkTarget;
+};
+
+bool writeTarGz(const QString& tarPath, const QVector<TarEntrySpec>& entries) {
+    archive* a = archive_write_new();
+    if (!a) return false;
+    archive_write_add_filter_gzip(a);
+    archive_write_set_format_pax_restricted(a);
+    if (archive_write_open_filename(a, QFile::encodeName(tarPath).constData()) != ARCHIVE_OK) {
+        archive_write_free(a);
+        return false;
+    }
+
+    for (const auto& item : entries) {
+        archive_entry* e = archive_entry_new();
+        const QByteArray p = item.path.toUtf8();
+        archive_entry_set_pathname(e, p.constData());
+        archive_entry_set_filetype(e, item.mode & AE_IFMT);
+        archive_entry_set_perm(e, item.mode & 0777);
+        if ((item.mode & AE_IFMT) == AE_IFLNK) {
+            const QByteArray t = item.symlinkTarget.toUtf8();
+            archive_entry_set_symlink(e, t.constData());
+            archive_entry_set_size(e, 0);
+        } else if ((item.mode & AE_IFMT) == AE_IFREG) {
+            archive_entry_set_size(e, item.content.size());
+        } else {
+            archive_entry_set_size(e, 0);
+        }
+
+        if (archive_write_header(a, e) != ARCHIVE_OK) {
+            archive_entry_free(e);
+            archive_write_close(a);
+            archive_write_free(a);
+            return false;
+        }
+        if ((item.mode & AE_IFMT) == AE_IFREG && !item.content.isEmpty()) {
+            archive_write_data(a, item.content.constData(), static_cast<size_t>(item.content.size()));
+        }
+        archive_entry_free(e);
+    }
+
+    archive_write_close(a);
+    archive_write_free(a);
+    return true;
+}
+
+void writeTextFile(const QString& path, const QByteArray& data) {
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile f(path);
+    QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    QCOMPARE(f.write(data), data.size());
+}
+
+} // namespace
+
+class TestCore : public QObject {
+    Q_OBJECT
+
+private slots:
+    void testVersionPreReleaseAndCompare();
+    void testProtonVersionsAndCachyTagFilter();
+    void testAssetRegexMatching();
+    void testAsarReader();
+    void testAtomAndAssetsParsing();
+    void testArchiveExtractorStripAndSecurity();
+    void testAtomicSwapAndRollback();
+    void testDesktopIntegrationInSandbox();
+    void testProtonCompatToolIsolation();
+    void testCleanAppAndSelfAssetRegex();
+};
+
+void TestCore::testVersionPreReleaseAndCompare() {
+    QVERIFY(!Version::isPreReleaseTag(QStringLiteral("7.2.3")));
+    QVERIFY(!Version::isPreReleaseTag(QStringLiteral("v2.22.4")));
+    QVERIFY(Version::isPreReleaseTag(QStringLiteral("7.2.4-nightly.3")));
+    QVERIFY(Version::isPreReleaseTag(QStringLiteral("v3.0.0-beta.3")));
+    QVERIFY(Version::isPreReleaseTag(QStringLiteral("1.0.0-rc.1")));
+
+    QCOMPARE(Version::compare(QStringLiteral("7.2.3"), QStringLiteral("v7.2.3")), VersionCompare::Same);
+    QCOMPARE(Version::compare(QStringLiteral("7.2.3"), QStringLiteral("v7.2.4")), VersionCompare::Older);
+    QCOMPARE(Version::compare(QStringLiteral("7.2.4-nightly.3"), QStringLiteral("v7.2.3")), VersionCompare::Newer);
+    QCOMPARE(Version::compare(QStringLiteral("7.2.4-nightly.2"), QStringLiteral("v7.2.4-nightly.3")), VersionCompare::Older);
+    QCOMPARE(Version::compare(QStringLiteral("3.0.0-beta.3"), QStringLiteral("v3.0.0")), VersionCompare::Older);
+    QCOMPARE(Version::compare(QStringLiteral("v3.0.0"), QStringLiteral("3.0.0-beta.3")), VersionCompare::Newer);
+}
+
+void TestCore::testProtonVersionsAndCachyTagFilter() {
+    // Proton-GE
+    QVERIFY(!Version::isPreReleaseTag(QStringLiteral("GE-Proton11-19")));
+    QCOMPARE(Version::compare(QStringLiteral("GE-Proton11-18"), QStringLiteral("GE-Proton11-19")), VersionCompare::Older);
+    QCOMPARE(Version::compare(QStringLiteral("GE-Proton11-19"), QStringLiteral("GE-Proton11-19")), VersionCompare::Same);
+    QCOMPARE(Version::compare(QStringLiteral("GE-Proton11-20"), QStringLiteral("GE-Proton11-19")), VersionCompare::Newer);
+
+    // Proton-CachyOS
+    QVERIFY(!Version::isPreReleaseTag(QStringLiteral("cachyos-11.0-20261203-slr")));
+    QVERIFY(Version::isPreReleaseTag(QStringLiteral("cachyos-11.0-20261204-nightly")));
+    QCOMPARE(Version::compare(QStringLiteral("cachyos-11.0-20261203-slr"),
+                              QStringLiteral("cachyos-11.0-20261204-nightly")),
+             VersionCompare::Older);
+    QCOMPARE(Version::compare(QStringLiteral("cachyos-11.0-20261203-nightly"),
+                              QStringLiteral("cachyos-11.0-20261203-slr")),
+             VersionCompare::Older);
+
+    // Proton-CachyOS Atom feed tag filtering must skip -base and -native
+    const QByteArray cachyAtom = R"XML(<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>cachyos-11.0-20261204-nightly</title>
+    <link rel="alternate" href="/CachyOS/proton-cachyos/releases/tag/cachyos-11.0-20261204-nightly"/>
+    <updated>2026-12-04T12:00:00Z</updated>
+  </entry>
+  <entry>
+    <title>cachyos-11.0-20261204-base</title>
+    <link rel="alternate" href="/CachyOS/proton-cachyos/releases/tag/cachyos-11.0-20261204-base"/>
+    <updated>2026-12-04T10:00:00Z</updated>
+  </entry>
+  <entry>
+    <title>cachyos-11.0-20261203-native</title>
+    <link rel="alternate" href="/CachyOS/proton-cachyos/releases/tag/cachyos-11.0-20261203-native"/>
+    <updated>2026-12-03T18:00:00Z</updated>
+  </entry>
+  <entry>
+    <title>cachyos-11.0-20261203-slr</title>
+    <link rel="alternate" href="/CachyOS/proton-cachyos/releases/tag/cachyos-11.0-20261203-slr"/>
+    <updated>2026-12-03T12:00:00Z</updated>
+  </entry>
+</feed>)XML";
+
+    const auto cachySpec = AppRegistry::findById(QStringLiteral("proton-cachyos"));
+    QVERIFY(cachySpec.has_value());
+    const TagFilter filter{cachySpec->stableTagRegex, cachySpec->preReleaseTagRegex};
+    const RepoReleases res = ReleaseFetcher::parseAtomFeed(cachyAtom, filter);
+    QVERIFY(res.error.isEmpty());
+    QVERIFY(res.stable.has_value());
+    QVERIFY(res.preRelease.has_value());
+    QCOMPARE(res.stable->tag, QStringLiteral("cachyos-11.0-20261203-slr"));
+    QCOMPARE(res.preRelease->tag, QStringLiteral("cachyos-11.0-20261204-nightly"));
+}
+
+void TestCore::testAssetRegexMatching() {
+    const auto cachy = AppRegistry::findById(QStringLiteral("proton-cachyos"));
+    QVERIFY(cachy.has_value());
+    const QRegularExpression cachyRe(cachy->assetRegex);
+    QVERIFY(cachyRe.match(QStringLiteral("proton-cachyos-11.0-20261203-slr-x86_64_v3.tar.xz")).hasMatch());
+    QVERIFY(cachyRe.match(QStringLiteral("proton-cachyos-11.0-20261204-base-6-g495baa97-x86_64_v3.tar.xz")).hasMatch());
+    QVERIFY(!cachyRe.match(QStringLiteral("proton-cachyos-11.0-20261203-slr-x86_64.tar.xz")).hasMatch());
+    QVERIFY(!cachyRe.match(QStringLiteral("proton-cachyos-11.0-20261203-slr-x86_64_v3-llvm.tar.xz")).hasMatch());
+    QVERIFY(!cachyRe.match(QStringLiteral("proton-cachyos-11.0-20261203-slr-arm64.tar.xz")).hasMatch());
+    QVERIFY(!cachyRe.match(QStringLiteral("proton-cachyos-11.0-20261203-slr-x86_64_v3.sha512sum")).hasMatch());
+
+    const auto ge = AppRegistry::findById(QStringLiteral("proton-ge"));
+    QVERIFY(ge.has_value());
+    const QRegularExpression geRe(ge->assetRegex);
+    QVERIFY(geRe.match(QStringLiteral("GE-Proton11-19-x86_64.tar.gz")).hasMatch());
+    QVERIFY(!geRe.match(QStringLiteral("GE-Proton11-19-aarch64.tar.gz")).hasMatch());
+    QVERIFY(!geRe.match(QStringLiteral("GE-Proton11-19-x86_64.sha512sum")).hasMatch());
+}
+
+void TestCore::testAsarReader() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString appDir = tmp.filePath(QStringLiteral("Ferdium"));
+    const QString asarPath = QDir(appDir).filePath(QStringLiteral("resources/app.asar"));
+    QVERIFY(writeSyntheticAsar(asarPath, R"({"name":"ferdium","version":"7.2.4-nightly.3"})"));
+
+    QString err;
+    const auto ver = AsarReader::readVersion(appDir, &err);
+    QVERIFY2(ver.has_value(), qPrintable(err));
+    QCOMPARE(*ver, QStringLiteral("7.2.4-nightly.3"));
+    QVERIFY(Version::isPreReleaseTag(*ver));
+}
+
+void TestCore::testAtomAndAssetsParsing() {
+    const QByteArray atomXml = R"XML(<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>v3.0.0-beta.3</title>
+    <link rel="alternate" type="text/html" href="/Heroic-Games-Launcher/HeroicGamesLauncher/releases/tag/v3.0.0-beta.3"/>
+    <updated>2026-12-14T12:00:00Z</updated>
+  </entry>
+  <entry>
+    <title>v2.22.4</title>
+    <link rel="alternate" type="text/html" href="/Heroic-Games-Launcher/HeroicGamesLauncher/releases/tag/v2.22.4"/>
+    <updated>2026-12-10T12:00:00Z</updated>
+  </entry>
+</feed>)XML";
+
+    const QDateTime fakeNow = QDateTime::fromString(QStringLiteral("2026-12-15T12:00:00Z"), Qt::ISODate);
+    const RepoReleases parsed = ReleaseFetcher::parseAtomFeed(atomXml, {}, fakeNow);
+    QVERIFY(parsed.error.isEmpty());
+    QVERIFY(parsed.stable.has_value());
+    QVERIFY(parsed.preRelease.has_value());
+    QCOMPARE(parsed.stable->tag, QStringLiteral("v2.22.4"));
+    QCOMPARE(parsed.stable->ageStr, QStringLiteral("5d"));
+    QCOMPARE(parsed.preRelease->tag, QStringLiteral("v3.0.0-beta.3"));
+    QCOMPARE(parsed.preRelease->ageStr, QStringLiteral("yesterday"));
+
+    const QByteArray assetsHtml = R"HTML(
+<li class="Box-row d-flex">
+  <a href="/ferdium/ferdium-app/releases/download/v7.2.3/Ferdium-linux-7.2.3.tar.gz">Ferdium-linux-7.2.3.tar.gz</a>
+  <span>sha256:7c7d9cf4c6480000000000000000000000000000000000000000000000001234</span>
+</li>)HTML";
+    const auto assets = ReleaseFetcher::parseExpandedAssetsHtml(QStringLiteral("ferdium/ferdium-app"), assetsHtml);
+    QCOMPARE(assets.size(), 1);
+    QCOMPARE(assets[0].fileName, QStringLiteral("Ferdium-linux-7.2.3.tar.gz"));
+    QCOMPARE(assets[0].sha256, QStringLiteral("7c7d9cf4c6480000000000000000000000000000000000000000000000001234"));
+}
+
+void TestCore::testArchiveExtractorStripAndSecurity() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString goodTar = tmp.filePath(QStringLiteral("good.tar.gz"));
+    QVERIFY(writeTarGz(goodTar, {
+        {QStringLiteral("Ferdium-linux-7.2.3/"), {}, AE_IFDIR | 0755, {}},
+        {QStringLiteral("Ferdium-linux-7.2.3/ferdium"), "#!/bin/sh\necho hi\n", AE_IFREG | 0755, {}},
+        {QStringLiteral("Ferdium-linux-7.2.3/resources/"), {}, AE_IFDIR | 0755, {}},
+        {QStringLiteral("Ferdium-linux-7.2.3/resources/readme.txt"), "hello", AE_IFREG | 0644, {}},
+    }));
+
+    const QString outDir = tmp.filePath(QStringLiteral("out"));
+    const ExtractResult goodRes = ArchiveExtractor::extract(goodTar, outDir, true);
+    QVERIFY2(goodRes.ok, qPrintable(goodRes.error));
+    QCOMPARE(goodRes.strippedPrefix, QStringLiteral("Ferdium-linux-7.2.3"));
+    QVERIFY(QFileInfo(QDir(outDir).filePath(QStringLiteral("ferdium"))).isExecutable());
+    QVERIFY(QFile::exists(QDir(outDir).filePath(QStringLiteral("resources/readme.txt"))));
+
+    const QString evilTar = tmp.filePath(QStringLiteral("evil.tar.gz"));
+    QVERIFY(writeTarGz(evilTar, {
+        {QStringLiteral("pkg/../../escape.txt"), "bad", AE_IFREG | 0644, {}},
+    }));
+    QVERIFY(!ArchiveExtractor::extract(evilTar, tmp.filePath(QStringLiteral("evil_out")), true).ok);
+
+    const QString symTar = tmp.filePath(QStringLiteral("sym.tar.gz"));
+    QVERIFY(writeTarGz(symTar, {
+        {QStringLiteral("pkg/link"), {}, AE_IFLNK | 0777, QStringLiteral("../../etc/passwd")},
+    }));
+    QVERIFY(!ArchiveExtractor::extract(symTar, tmp.filePath(QStringLiteral("sym_out")), true).ok);
+}
+
+void TestCore::testAtomicSwapAndRollback() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const QString target = tmp.filePath(QStringLiteral("App"));
+    const QString staging = tmp.filePath(QStringLiteral(".App.staging"));
+
+    writeTextFile(QDir(target).filePath(QStringLiteral("ver.txt")), "old");
+    writeTextFile(QDir(staging).filePath(QStringLiteral("ver.txt")), "new");
+
+    QString err;
+    QVERIFY2(AppManager::swapDirectoriesAtomically(staging, target, &err), qPrintable(err));
+    {
+        QFile f(QDir(target).filePath(QStringLiteral("ver.txt")));
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), QByteArray("new"));
+    }
+
+    QVERIFY(!AppManager::swapDirectoriesAtomically(tmp.filePath(QStringLiteral("does-not-exist")), target, &err));
+    {
+        QFile f(QDir(target).filePath(QStringLiteral("ver.txt")));
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        QCOMPARE(f.readAll(), QByteArray("new"));
+    }
+}
+
+void TestCore::testDesktopIntegrationInSandbox() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+
+    const Paths paths = Paths::fromRoot(tmp.path());
+    const auto ferdium = AppRegistry::findById(QStringLiteral("ferdium"));
+    QVERIFY(ferdium.has_value());
+
+    QString err;
+    QVERIFY2(DesktopIntegration::installDesktopEntry(*ferdium, paths, &err), qPrintable(err));
+    QVERIFY2(DesktopIntegration::installIcon(*ferdium, paths, "<svg/>", &err), qPrintable(err));
+
+    const QString desktopPath = paths.desktopFilePath(ferdium->desktop.desktopFileName);
+    const QString iconPath = paths.scalableIconPath(ferdium->desktop.iconName);
+    QVERIFY(QFile::exists(desktopPath));
+    QVERIFY(QFile::exists(iconPath));
+
+    QFile df(desktopPath);
+    QVERIFY(df.open(QIODevice::ReadOnly));
+    const QString desktopContent = QString::fromUtf8(df.readAll());
+    QVERIFY(desktopContent.contains(QStringLiteral("Exec=%1/ferdium %U").arg(paths.appInstallDir(QStringLiteral("Ferdium")))));
+    QVERIFY(desktopContent.contains(QStringLiteral("Icon=ferdium")));
+
+    QVERIFY(DesktopIntegration::removeIntegration(*ferdium, paths, &err));
+    QVERIFY(!QFile::exists(desktopPath));
+    QVERIFY(!QFile::exists(iconPath));
+}
+
+void TestCore::testProtonCompatToolIsolation() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const Paths paths = Paths::fromRoot(tmp.path());
+
+    // Simulate user's unmanaged "Proton-CachyOS Latest-x86_64_v3" folder
+    const QString latestDir = paths.compatToolInstallDir(QStringLiteral("Proton-CachyOS Latest-x86_64_v3"));
+    writeTextFile(QDir(latestDir).filePath(QStringLiteral("proton")), "#!/usr/bin/env python3\n");
+    writeTextFile(QDir(latestDir).filePath(QStringLiteral("version")), "1792531047 cachyos-11.0-20261015-slr\n");
+
+    // Initially, neither Proton-GE nor versioned Proton-CachyOS should be considered installed
+    AppManager mgr(paths);
+    const AppState* cachy = mgr.stateFor(QStringLiteral("proton-cachyos"));
+    const AppState* ge = mgr.stateFor(QStringLiteral("proton-ge"));
+    QVERIFY(cachy && !cachy->installed);
+    QVERIFY(ge && !ge->installed);
+
+    // Add versioned Proton-CachyOS and Proton-GE folders
+    const QString verCachyDir = paths.compatToolInstallDir(QStringLiteral("proton-cachyos-11.0-20261203-slr-x86_64_v3"));
+    writeTextFile(QDir(verCachyDir).filePath(QStringLiteral("proton")), "#!/usr/bin/env python3\n");
+    writeTextFile(QDir(verCachyDir).filePath(QStringLiteral("version")), "1797191723 cachyos-11.0-20261203-slr\n");
+
+    const QString verGeDir = paths.compatToolInstallDir(QStringLiteral("GE-Proton11-19-x86_64"));
+    writeTextFile(QDir(verGeDir).filePath(QStringLiteral("proton")), "#!/usr/bin/env python3\n");
+    writeTextFile(QDir(verGeDir).filePath(QStringLiteral("version")), "1797275376 GE-Proton11-19\n");
+
+    mgr.refreshLocalStates();
+    cachy = mgr.stateFor(QStringLiteral("proton-cachyos"));
+    ge = mgr.stateFor(QStringLiteral("proton-ge"));
+    QVERIFY(cachy->installed);
+    QCOMPARE(cachy->installedVersion, QStringLiteral("cachyos-11.0-20261203-slr"));
+    QVERIFY(!cachy->installedIsPreRelease);
+    QCOMPARE(cachy->managedCompatPaths.size(), 1);
+    QVERIFY(ge->installed);
+    QCOMPARE(ge->installedVersion, QStringLiteral("GE-Proton11-19"));
+    QVERIFY(!ge->installedIsPreRelease);
+
+    // Uninstalling proton-cachyos must remove ONLY the versioned folder and keep "Proton-CachyOS Latest-x86_64_v3"
+    mgr.uninstallApp(QStringLiteral("proton-cachyos"));
+    QVERIFY(!QDir(verCachyDir).exists());
+    QVERIFY(QDir(latestDir).exists());
+    QVERIFY(QDir(verGeDir).exists());
+}
+
+void TestCore::testCleanAppAndSelfAssetRegex() {
+    // 1. Self asset regex
+    const auto selfSpec = AppRegistry::findById(QStringLiteral("frog-tarball"));
+    QVERIFY(selfSpec.has_value());
+    QVERIFY(selfSpec->isSelfApp);
+    const QRegularExpression selfRe(selfSpec->assetRegex);
+    QVERIFY(selfRe.match(QStringLiteral("frog-tarball-0.1.0-linux-x86_64.tar.gz")).hasMatch());
+    QVERIFY(selfRe.match(QStringLiteral("frog-tarball-0.2.0-rc.1-linux-x86_64.tar.gz")).hasMatch());
+    QVERIFY(!selfRe.match(QStringLiteral("frog-tarball-0.1.0-linux-x86_64.tar.gz.sha256")).hasMatch());
+
+    // 2. Clean wipe for Heroic in isolated sandbox
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const Paths paths = Paths::fromRoot(tmp.path());
+
+    const auto heroic = AppRegistry::findById(QStringLiteral("heroic"));
+    QVERIFY(heroic.has_value());
+
+    const QString installDir = paths.appInstallDir(heroic->installFolder);
+    const QString cfgDir = QDir(paths.configBaseDir).filePath(QStringLiteral("heroic"));
+    const QString cacheDir = QDir(paths.cacheBaseDir).filePath(QStringLiteral("heroic_gogdl"));
+    const QString stateDir = QDir(paths.stateBaseDir).filePath(QStringLiteral("Heroic"));
+    const QString unrelatedDir = QDir(paths.configBaseDir).filePath(QStringLiteral("keep-me"));
+
+    writeTextFile(QDir(installDir).filePath(QStringLiteral("heroic")), "#!/bin/sh\n");
+    writeTextFile(QDir(cfgDir).filePath(QStringLiteral("config.json")), "{}");
+    writeTextFile(QDir(cacheDir).filePath(QStringLiteral("cache.bin")), "x");
+    writeTextFile(QDir(stateDir).filePath(QStringLiteral("state.log")), "y");
+    writeTextFile(QDir(unrelatedDir).filePath(QStringLiteral("ok.txt")), "keep");
+    QVERIFY(DesktopIntegration::installDesktopEntry(*heroic, paths));
+    QVERIFY(DesktopIntegration::installIcon(*heroic, paths, "<svg/>"));
+
+    AppManager mgr(paths);
+    const QStringList targets = mgr.collectCleanTargets(QStringLiteral("heroic"));
+    QCOMPARE(targets.size(), 6); // installDir, desktop, icon, config, cache, state
+
+    mgr.cleanApp(QStringLiteral("heroic"));
+    QVERIFY(!QDir(installDir).exists());
+    QVERIFY(!QDir(cfgDir).exists());
+    QVERIFY(!QDir(cacheDir).exists());
+    QVERIFY(!QDir(stateDir).exists());
+    QVERIFY(!QFile::exists(paths.desktopFilePath(heroic->desktop.desktopFileName)));
+    QVERIFY(!QFile::exists(paths.scalableIconPath(heroic->desktop.iconName)));
+    QVERIFY(QDir(unrelatedDir).exists());
+}
+
+QTEST_MAIN(TestCore)
+#include "test_core.moc"

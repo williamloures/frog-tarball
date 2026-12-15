@@ -1,0 +1,151 @@
+#include "core/DesktopIntegration.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QProcess>
+#include <QSaveFile>
+#include <QStandardPaths>
+
+namespace tu {
+
+QString DesktopIntegration::renderDesktopEntry(const AppSpec& app, const Paths& paths) {
+    const QString execPath = QDir(paths.appInstallDir(app.installFolder)).filePath(app.binaryRelPath);
+    QString execLine = execPath;
+    if (!app.desktop.execArgs.isEmpty()) {
+        execLine += QLatin1Char(' ') + app.desktop.execArgs;
+    }
+
+    QStringList lines;
+    lines << QStringLiteral("[Desktop Entry]");
+    lines << QStringLiteral("Name=%1").arg(app.desktop.name);
+    if (!app.desktop.comment.isEmpty()) {
+        lines << QStringLiteral("Comment=%1").arg(app.desktop.comment);
+    }
+    lines << QStringLiteral("Exec=%1").arg(execLine);
+    lines << QStringLiteral("Terminal=false");
+    if (app.desktop.singleMainWindow) {
+        lines << QStringLiteral("SingleMainWindow=true");
+    }
+    lines << QStringLiteral("Type=Application");
+    if (!app.desktop.iconName.isEmpty()) {
+        lines << QStringLiteral("Icon=%1").arg(app.desktop.iconName);
+    }
+    if (!app.desktop.startupWMClass.isEmpty()) {
+        lines << QStringLiteral("StartupWMClass=%1").arg(app.desktop.startupWMClass);
+    }
+    if (!app.desktop.mimeType.isEmpty()) {
+        lines << QStringLiteral("MimeType=%1").arg(app.desktop.mimeType);
+    }
+    if (!app.desktop.categories.isEmpty()) {
+        lines << QStringLiteral("Categories=%1").arg(app.desktop.categories);
+    }
+    return lines.join(QLatin1Char('\n')) + QLatin1Char('\n');
+}
+
+bool DesktopIntegration::installDesktopEntry(const AppSpec& app, const Paths& paths, QString* errorOut) {
+    if (app.desktop.desktopFileName.isEmpty()) {
+        return true;
+    }
+    if (!QDir().mkpath(paths.desktopDir)) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("Failed to create desktop applications directory: %1").arg(paths.desktopDir);
+        }
+        return false;
+    }
+
+    const QString desktopPath = paths.desktopFilePath(app.desktop.desktopFileName);
+    QSaveFile file(desktopPath);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("Failed to open '%1' for writing: %2").arg(desktopPath, file.errorString());
+        }
+        return false;
+    }
+
+    const QByteArray data = renderDesktopEntry(app, paths).toUtf8();
+    if (file.write(data) != data.size() || !file.commit()) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("Failed to write '%1': %2").arg(desktopPath, file.errorString());
+        }
+        return false;
+    }
+    return true;
+}
+
+bool DesktopIntegration::installIcon(const AppSpec& app,
+                                     const Paths& paths,
+                                     const QByteArray& svgBytes,
+                                     QString* errorOut) {
+    if (app.desktop.iconName.isEmpty() || svgBytes.isEmpty()) {
+        return true;
+    }
+
+    const QString iconPath = paths.scalableIconPath(app.desktop.iconName);
+    const QString parentDir = QFileInfo(iconPath).absolutePath();
+    if (!QDir().mkpath(parentDir)) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("Failed to create icon directory: %1").arg(parentDir);
+        }
+        return false;
+    }
+
+    QSaveFile file(iconPath);
+    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("Failed to open icon '%1': %2").arg(iconPath, file.errorString());
+        }
+        return false;
+    }
+
+    if (file.write(svgBytes) != svgBytes.size() || !file.commit()) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("Failed to save icon '%1': %2").arg(iconPath, file.errorString());
+        }
+        return false;
+    }
+    return true;
+}
+
+bool DesktopIntegration::removeIntegration(const AppSpec& app, const Paths& paths, QString* errorOut) {
+    bool allOk = true;
+
+    if (!app.desktop.desktopFileName.isEmpty()) {
+        const QString desktopPath = paths.desktopFilePath(app.desktop.desktopFileName);
+        if (QFile::exists(desktopPath) && !QFile::remove(desktopPath)) {
+            if (errorOut) *errorOut = QStringLiteral("Failed to remove %1").arg(desktopPath);
+            allOk = false;
+        }
+    }
+
+    if (!app.desktop.iconName.isEmpty()) {
+        const QString iconPath = paths.scalableIconPath(app.desktop.iconName);
+        if (QFile::exists(iconPath) && !QFile::remove(iconPath)) {
+            if (errorOut) *errorOut = QStringLiteral("Failed to remove %1").arg(iconPath);
+            allOk = false;
+        }
+    }
+
+    return allOk;
+}
+
+void DesktopIntegration::refreshDesktopCaches(const Paths& paths) {
+    if (paths.isSandboxed) {
+        return;
+    }
+
+    if (const QString bin = QStandardPaths::findExecutable(QStringLiteral("update-desktop-database"));
+        !bin.isEmpty()) {
+        QProcess::startDetached(bin, {paths.desktopDir});
+    }
+    if (const QString bin = QStandardPaths::findExecutable(QStringLiteral("gtk-update-icon-cache"));
+        !bin.isEmpty()) {
+        QProcess::startDetached(bin, {QStringLiteral("-f"), QStringLiteral("-t"), paths.iconsDir});
+    }
+    if (const QString bin = QStandardPaths::findExecutable(QStringLiteral("kbuildsycoca6"));
+        !bin.isEmpty()) {
+        QProcess::startDetached(bin, {});
+    }
+}
+
+} // namespace tu

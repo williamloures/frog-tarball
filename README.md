@@ -20,15 +20,65 @@ Native Qt 6 + `libarchive` desktop manager for GitHub tarball applications and S
 
 ## Quick Start (Prebuilt Release)
 
-1. Download `frog-tarball-<version>-linux-x86_64.tar.gz` from [Releases](https://github.com/williamloures/frog-tarball/releases).
-2. Extract it and run `./frog-tarball`.
-3. Click **Install & Integrate Now** on the top banner to place Frog Tarball in `~/apps/FrogTarball` and register its desktop launcher and icon.
+1. Make sure the [Runtime Dependencies](#runtime-dependencies) below are installed on your system.
+2. Download `frog-tarball-<version>-linux-x86_64.tar.gz` from [Releases](https://github.com/williamloures/frog-tarball/releases).
+3. Extract it and run `./frog-tarball`.
+4. Click **Install & Integrate Now** on the top banner to place Frog Tarball in `~/apps/FrogTarball` and register its desktop launcher and icon.
 
-### Runtime Requirements
-- Qt 6 (`Qt6Widgets`, `Qt6Network`, `Qt6Xml`, `Qt6Concurrent`, `Qt6Svg`)
-- `libarchive` (`libarchive.so.13`)
+## Runtime Dependencies
+
+Frog Tarball links directly against your system libraries (no bundled Qt or `libarchive` copies).
+
+### System & Binary Compatibility
+- **OS / Architecture:** 64-bit Linux (`x86_64`) with `/proc` mounted (used to detect running apps before atomic updates).
+- **Prebuilt releases:** Built on **Ubuntu 24.04 LTS**, requiring **`glibc` ≥ 2.39**, **`libstdc++` (GCC 13+)**, and **Qt ≥ 6.4**. On distributions with older base libraries, [build from source](#build-from-source) instead.
+
+### Required Libraries & Plugins
+- **Qt 6 (≥ 6.4):**
+  - Core modules: `Qt6Core`, `Qt6Gui`, `Qt6Widgets`, `Qt6Network`, `Qt6Xml`, `Qt6Concurrent`, `Qt6Svg` (`libQt6*.so.6`)
+  - **SVG icon/image plugin** (typically provided by `Qt6Svg`) for rendering Frog Tarball's icon and downloaded SVG app icons
+  - **TLS/SSL backend** (typically OpenSSL 3 via Qt's OpenSSL TLS plugin) + system CA certificates for HTTPS access to GitHub
+  - **Display platform plugin:** Wayland (`qt6-wayland`) for native Wayland sessions, or XCB for X11 / XWayland
+- **`libarchive` (`libarchive.so.13`)** built with **`gzip` (`zlib`)** and **`xz` (`liblzma`)** support for extracting `.tar.gz` and `.tar.xz` archives
+- **OpenGL / GLX (`libOpenGL.so.0`, `libGLX.so.0`)** (normally pulled in automatically by Qt 6 / Mesa / GPU drivers)
+
+### Optional Desktop Integration Utilities
+Used automatically if present in `PATH` (Frog Tarball works fine without them):
+- `xdg-open` — opens install folders and GitHub release pages from the UI
+- `update-desktop-database`, `gtk-update-icon-cache`, `kbuildsycoca6` — refreshes application launcher and icon caches after installing or removing `.desktop` entries and icons
+
+### Installing Runtime Dependencies by Distribution
+
+- **Ubuntu 24.04+ / Debian 13+ (Trixie):**
+  ```bash
+  sudo apt install libqt6widgets6t64 libqt6network6t64 libqt6xml6t64 libqt6concurrent6t64 libqt6svg6 qt6-wayland libarchive13t64
+  ```
+  *(Omit `qt6-wayland` on X11-only systems.)*
+
+- **Fedora:**
+  ```bash
+  sudo dnf install qt6-qtbase qt6-qtbase-gui qt6-qtsvg qt6-qtwayland libarchive
+  ```
+
+- **Arch Linux / CachyOS:**
+  ```bash
+  sudo pacman -S qt6-base qt6-svg qt6-wayland libarchive
+  ```
+
+- **Gentoo:**
+  ```bash
+  emerge dev-qt/qtbase dev-qt/qtsvg dev-qt/qtwayland app-arch/libarchive
+  ```
+  *(Ensure `dev-qt/qtbase` has `gui widgets network ssl xml concurrent opengl` plus `wayland` and/or `X`, and `app-arch/libarchive` has `lzma`.)*
+
+- **openSUSE Tumbleweed:**
+  ```bash
+  sudo zypper install libQt6Widgets6 libQt6Network6 libQt6Xml6 libQt6Concurrent6 libQt6Svg6 qt6-wayland libarchive13
+  ```
 
 ## Build from Source
+
+Requires a C++20 compiler, CMake ≥ 3.21, Ninja, `pkg-config`, and development headers for Qt 6 (`Core`, `Gui`, `Widgets`, `Network`, `Xml`, `Concurrent`, `Svg`, plus optional `Test`) and `libarchive`.
 
 ```bash
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release

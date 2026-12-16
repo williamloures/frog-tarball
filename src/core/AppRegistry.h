@@ -9,7 +9,7 @@ namespace tu {
 
 enum class AppKind {
     DesktopApp,      // Installed into <appsDir>/<installFolder>, with .desktop & icon integration
-    SteamCompatTool  // Installed into <compatToolsDir>/<versionedTopLevelDir>, no .desktop
+    SteamCompatTool  // Installed into <compatToolsDir>/<installFolder> with rolling compatibilitytool.vdf
 };
 
 enum class VersionDetector {
@@ -47,12 +47,13 @@ struct AppSpec {
     AppKind kind = AppKind::DesktopApp;
     bool isSelfApp = false;
 
-    // For DesktopApp: fixed folder name under appsDir (e.g. "Ferdium").
+    // Fixed folder name under appsDir (DesktopApp) or compatToolsDir (SteamCompatTool).
     QString installFolder;
 
-    // For SteamCompatTool: matches managed versioned folders inside compatibilitytools.d
-    // (explicitly excludes unversioned folders like "Proton-CachyOS Latest-x86_64_v3").
-    QString compatFolderRegex;
+    // For SteamCompatTool: stable internal key and Steam UI display_name written into compatibilitytool.vdf
+    // so Steam games bound to this tool automatically move to newer versions on update.
+    QString compatToolName;
+    QString compatToolDisplayName;
 
     QString binaryRelPath;   // Expected executable inside install dir
     QString assetRegex;      // Regex matching the Linux tarball asset filename

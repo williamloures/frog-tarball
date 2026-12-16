@@ -446,43 +446,103 @@ void TestCore::testProtonCompatToolIsolation() {
     QVERIFY(tmp.isValid());
     const Paths paths = Paths::fromRoot(tmp.path());
 
-    // Simulate user's unmanaged "Proton-CachyOS Latest-x86_64_v3" folder
-    const QString latestDir = paths.compatToolInstallDir(QStringLiteral("Proton-CachyOS Latest-x86_64_v3"));
-    writeTextFile(QDir(latestDir).filePath(QStringLiteral("proton")), "#!/usr/bin/env python3\n");
-    writeTextFile(QDir(latestDir).filePath(QStringLiteral("version")), "1792531047 cachyos-11.0-20261015-slr\n");
+    // Unmanaged manually-installed versioned Proton folders must be completely ignored
+    const QString unmanagedCachyDir =
+        paths.compatToolInstallDir(QStringLiteral("proton-cachyos-11.0-20261203-slr-x86_64_v3"));
+    writeTextFile(QDir(unmanagedCachyDir).filePath(QStringLiteral("proton")), "#!/usr/bin/env python3\n");
+    writeTextFile(QDir(unmanagedCachyDir).filePath(QStringLiteral("version")), "1797191723 cachyos-11.0-20261203-slr\n");
 
-    // Initially, neither Proton-GE nor versioned Proton-CachyOS should be considered installed
+    const QString unmanagedGeDir = paths.compatToolInstallDir(QStringLiteral("GE-Proton11-18-x86_64"));
+    writeTextFile(QDir(unmanagedGeDir).filePath(QStringLiteral("proton")), "#!/usr/bin/env python3\n");
+    writeTextFile(QDir(unmanagedGeDir).filePath(QStringLiteral("version")), "1797000000 GE-Proton11-18\n");
+
     AppManager mgr(paths);
     const AppState* cachy = mgr.stateFor(QStringLiteral("proton-cachyos"));
     const AppState* ge = mgr.stateFor(QStringLiteral("proton-ge"));
     QVERIFY(cachy && !cachy->installed);
     QVERIFY(ge && !ge->installed);
+    QCOMPARE(cachy->installPath,
+             paths.compatToolInstallDir(QStringLiteral("Proton-CachyOS-Latest-x86_64_v3")));
+    QCOMPARE(ge->installPath,
+             paths.compatToolInstallDir(QStringLiteral("GE-Proton-Latest")));
 
-    // Add versioned Proton-CachyOS and Proton-GE folders
-    const QString verCachyDir = paths.compatToolInstallDir(QStringLiteral("proton-cachyos-11.0-20261203-slr-x86_64_v3"));
-    writeTextFile(QDir(verCachyDir).filePath(QStringLiteral("proton")), "#!/usr/bin/env python3\n");
-    writeTextFile(QDir(verCachyDir).filePath(QStringLiteral("version")), "1797191723 cachyos-11.0-20261203-slr\n");
+    // Install into managed unversioned rolling folders
+    const QString managedCachyDir = cachy->installPath;
+    writeTextFile(QDir(managedCachyDir).filePath(QStringLiteral("proton")), "#!/usr/bin/env python3\n");
+    writeTextFile(QDir(managedCachyDir).filePath(QStringLiteral("version")), "1797450000 cachyos-11.0-20261204-slr\n");
 
-    const QString verGeDir = paths.compatToolInstallDir(QStringLiteral("GE-Proton11-19-x86_64"));
-    writeTextFile(QDir(verGeDir).filePath(QStringLiteral("proton")), "#!/usr/bin/env python3\n");
-    writeTextFile(QDir(verGeDir).filePath(QStringLiteral("version")), "1797275376 GE-Proton11-19\n");
+    const QString managedGeDir = ge->installPath;
+    writeTextFile(QDir(managedGeDir).filePath(QStringLiteral("proton")), "#!/usr/bin/env python3\n");
+    writeTextFile(QDir(managedGeDir).filePath(QStringLiteral("version")), "1797275376 GE-Proton11-19\n");
+
+    // Verify compatibilitytool.vdf patching preserves upstream layout & sets stable key + display_name
+    const QByteArray upstreamVdf = R"VDF("compatibilitytools"
+{
+  "compat_tools"
+  {
+    "proton-cachyos-11.0-20261204-slr-x86_64_v3" // Internal name of this tool
+    {
+      // Comment preserved
+      "install_path" "."
+      "display_name" "proton-cachyos-11.0-20261204-slr-x86_64_v3"
+      "from_oslist"  "windows"
+      "to_oslist"    "linux"
+    }
+  }
+}
+)VDF";
+    const QString cachyVdfPath = QDir(managedCachyDir).filePath(QStringLiteral("compatibilitytool.vdf"));
+    writeTextFile(cachyVdfPath, upstreamVdf);
+    QString vdfErr;
+    QVERIFY2(AppManager::patchCompatToolVdf(managedCachyDir,
+                                            cachy->spec.compatToolName,
+                                            cachy->spec.compatToolDisplayName,
+                                            &vdfErr),
+             qPrintable(vdfErr));
+    {
+        QFile f(cachyVdfPath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QString patched = QString::fromUtf8(f.readAll());
+        QVERIFY(patched.contains(QStringLiteral("\"Proton-CachyOS-Latest-x86_64_v3\"")));
+        QVERIFY(patched.contains(QStringLiteral("\"display_name\" \"Proton-CachyOS Latest (x86_64-v3)\"")));
+        QVERIFY(patched.contains(QStringLiteral("\"install_path\" \".\"")));
+        QVERIFY(patched.contains(QStringLiteral("// Comment preserved")));
+        QVERIFY(!patched.contains(QStringLiteral("20261204")));
+    }
+
+    // Fallback canonical VDF rewrite when existing VDF has unexpected format
+    const QString geVdfPath = QDir(managedGeDir).filePath(QStringLiteral("compatibilitytool.vdf"));
+    writeTextFile(geVdfPath, "unexpected content");
+    QVERIFY2(AppManager::patchCompatToolVdf(managedGeDir,
+                                            ge->spec.compatToolName,
+                                            ge->spec.compatToolDisplayName,
+                                            &vdfErr),
+             qPrintable(vdfErr));
+    {
+        QFile f(geVdfPath);
+        QVERIFY(f.open(QIODevice::ReadOnly));
+        const QString patched = QString::fromUtf8(f.readAll());
+        QVERIFY(patched.contains(QStringLiteral("\"GE-Proton-Latest\"")));
+        QVERIFY(patched.contains(QStringLiteral("\"display_name\" \"GE-Proton (Latest)\"")));
+        QVERIFY(patched.contains(QStringLiteral("\"install_path\" \".\"")));
+    }
 
     mgr.refreshLocalStates();
     cachy = mgr.stateFor(QStringLiteral("proton-cachyos"));
     ge = mgr.stateFor(QStringLiteral("proton-ge"));
     QVERIFY(cachy->installed);
-    QCOMPARE(cachy->installedVersion, QStringLiteral("cachyos-11.0-20261203-slr"));
+    QCOMPARE(cachy->installedVersion, QStringLiteral("cachyos-11.0-20261204-slr"));
     QVERIFY(!cachy->installedIsPreRelease);
-    QCOMPARE(cachy->managedCompatPaths.size(), 1);
     QVERIFY(ge->installed);
     QCOMPARE(ge->installedVersion, QStringLiteral("GE-Proton11-19"));
     QVERIFY(!ge->installedIsPreRelease);
 
-    // Uninstalling proton-cachyos must remove ONLY the versioned folder and keep "Proton-CachyOS Latest-x86_64_v3"
+    // Uninstalling proton-cachyos must remove ONLY the managed unversioned folder and keep unmanaged folders + GE
     mgr.uninstallApp(QStringLiteral("proton-cachyos"));
-    QVERIFY(!QDir(verCachyDir).exists());
-    QVERIFY(QDir(latestDir).exists());
-    QVERIFY(QDir(verGeDir).exists());
+    QVERIFY(!QDir(managedCachyDir).exists());
+    QVERIFY(QDir(unmanagedCachyDir).exists());
+    QVERIFY(QDir(unmanagedGeDir).exists());
+    QVERIFY(QDir(managedGeDir).exists());
 }
 
 void TestCore::testCleanAppAndSelfAssetRegex() {

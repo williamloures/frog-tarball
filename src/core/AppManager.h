@@ -36,7 +36,6 @@ struct AppState {
     bool installedIsPreRelease = false;
     QString installedTag;
     QString installPath;
-    QStringList managedCompatPaths;
     bool hasCleanableFiles = false;
     IntegrationStatus integration;
 
@@ -132,6 +131,13 @@ public:
     // Reads the version token from a Steam Proton 'version' file ("<timestamp> <version>").
     static std::optional<QString> readProtonVersionFile(const QString& compatDir);
 
+    // Patches compatibilitytool.vdf inside compatDir to use a stable internal key and display_name
+    // so Steam games bound to this compatibility tool automatically use newer versions on update.
+    static bool patchCompatToolVdf(const QString& compatDir,
+                                   const QString& internalName,
+                                   const QString& displayName,
+                                   QString* errorOut = nullptr);
+
 signals:
     void appStateChanged(const QString& appId);
     void iconCached(const QString& appId);
@@ -169,8 +175,7 @@ private:
                          const ReleaseInfo& release,
                          TargetChannel channel,
                          const ReleaseAsset& asset,
-                         const QString& stagingDir,
-                         const QString& extractedTopLevelDir);
+                         const QString& stagingDir);
 
     Paths m_paths;
     QNetworkAccessManager m_nam;

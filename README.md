@@ -8,9 +8,9 @@ Native Qt 6 + `libarchive` desktop manager for GitHub tarball applications and S
   - **Ferdium** (`ferdium/ferdium-app`) — stable & nightly pre-releases
   - **Heroic Games Launcher** (`Heroic-Games-Launcher/HeroicGamesLauncher`) — stable & beta pre-releases
   - **Teams for Linux** (`IsmaelMartinez/teams-for-linux`) — unofficial Microsoft Teams desktop client
-- **Steam Compatibility Tools** (installed to `~/.local/share/Steam/compatibilitytools.d/<versioned-folder>`):
-  - **Proton-GE** (`GloriousEggroll/proton-ge-custom`, `x86_64`)
-  - **Proton-CachyOS** (`CachyOS/proton-cachyos`, `x86_64_v3` Steam Linux Runtime — stable `-slr` & `-nightly` pre-releases; preserves versioned folder names so unmanaged tools like `Proton-CachyOS Latest-x86_64_v3` are never touched)
+- **Steam Compatibility Tools** (installed into rolling unversioned folders in `~/.local/share/Steam/compatibilitytools.d/` with stable `compatibilitytool.vdf` IDs so Steam games automatically move to newer versions on update):
+  - **Proton-GE** (`GloriousEggroll/proton-ge-custom`, `x86_64` — `GE-Proton-Latest` / **`GE-Proton (Latest)`**)
+  - **Proton-CachyOS** (`CachyOS/proton-cachyos`, `x86_64_v3` Steam Linux Runtime — stable `-slr` & `-nightly` pre-releases — `Proton-CachyOS-Latest-x86_64_v3` / **`Proton-CachyOS Latest (x86_64-v3)`**)
 
 ## Features
 - **No GitHub REST API required:** Checks releases via Atom feeds (`releases.atom`), `/releases/latest` redirect, and `/releases/expanded_assets/<tag>` with automatic **SHA-256** verification.

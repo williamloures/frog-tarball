@@ -255,7 +255,7 @@ AppDetailWidget::AppDetailWidget(const AppManager* manager, QWidget* parent)
     m_desktopEntryValue = makeSelectableLabel(installGroup);
     m_iconKey = new QLabel(QStringLiteral("Desktop Icon:"), installGroup);
     m_iconValue = makeSelectableLabel(installGroup);
-    m_compatNoteKey = new QLabel(QStringLiteral("Steam Directory:"), installGroup);
+    m_compatNoteKey = new QLabel(QStringLiteral("Steam Tool Name:"), installGroup);
     m_compatNoteValue = makeSelectableLabel(installGroup);
     m_repoValue = new QLabel(installGroup);
     m_repoValue->setOpenExternalLinks(false);
@@ -509,13 +509,14 @@ void AppDetailWidget::setAppState(const AppState& st) {
             }
         }
     } else {
-        m_locationValue->setText(
-            st.installed ? st.installPath
-                         : QStringLiteral("Not installed"));
+        const QString loc = st.installPath.isEmpty()
+                                ? m_manager->paths().compatToolInstallDir(st.spec.installFolder)
+                                : st.installPath;
+        m_locationValue->setText(st.installed ? loc : QStringLiteral("%1 (not installed yet)").arg(loc));
         m_installForm->setRowVisible(m_desktopEntryValue, false);
         m_installForm->setRowVisible(m_iconValue, false);
         m_installForm->setRowVisible(m_compatNoteValue, true);
-        m_compatNoteValue->setText(m_manager->paths().compatToolsDir);
+        m_compatNoteValue->setText(st.spec.compatToolDisplayName);
     }
 
     const QString repoUrl = QStringLiteral("https://github.com/%1").arg(st.spec.githubRepo);

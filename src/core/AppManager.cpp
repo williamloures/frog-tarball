@@ -286,6 +286,83 @@ std::optional<QString> AppManager::readProtonVersionFile(const QString& compatDi
     return parts[0];
 }
 
+bool AppManager::patchCompatToolVdf(const QString& compatDir,
+                                    const QString& internalName,
+                                    const QString& displayName,
+                                    QString* errorOut) {
+    if (internalName.isEmpty() || displayName.isEmpty()) {
+        if (errorOut) *errorOut = QStringLiteral("Invalid Steam compatibility tool metadata");
+        return false;
+    }
+
+    const QString vdfPath = QDir(compatDir).filePath(QStringLiteral("compatibilitytool.vdf"));
+    QString content;
+    {
+        QFile f(vdfPath);
+        if (!f.open(QIODevice::ReadOnly)) {
+            if (errorOut) {
+                *errorOut = QStringLiteral("Failed opening compatibilitytool.vdf: %1").arg(f.errorString());
+            }
+            return false;
+        }
+        content = QString::fromUtf8(f.readAll());
+    }
+
+    // Patch the internal tool key inside "compat_tools" { "<KEY>" ... } and its "display_name",
+    // preserving any additional upstream keys or comments. Fall back to a canonical Valve VDF
+    // if the file layout is unexpected.
+    static const QRegularExpression keyRe(
+        QStringLiteral(R"RE("compat_tools"\s*(?://[^\n]*\n\s*)*\{\s*(?://[^\n]*\n\s*)*"([^"]+)")RE"));
+    static const QRegularExpression displayRe(
+        QStringLiteral(R"RE("display_name"[ \t]+"([^"]+)")RE"));
+
+    QString updated = content;
+    const auto keyMatch = keyRe.match(updated);
+    bool patched = false;
+    if (keyMatch.hasMatch()) {
+        updated.replace(keyMatch.capturedStart(1), keyMatch.capturedLength(1), internalName);
+        const auto displayMatch = displayRe.match(updated);
+        if (displayMatch.hasMatch()) {
+            updated.replace(displayMatch.capturedStart(1), displayMatch.capturedLength(1), displayName);
+            patched = true;
+        }
+    }
+
+    if (!patched) {
+        updated = QStringLiteral(
+                      "\"compatibilitytools\"\n"
+                      "{\n"
+                      "  \"compat_tools\"\n"
+                      "  {\n"
+                      "    \"%1\"\n"
+                      "    {\n"
+                      "      \"install_path\" \".\"\n"
+                      "      \"display_name\" \"%2\"\n"
+                      "      \"from_oslist\"  \"windows\"\n"
+                      "      \"to_oslist\"    \"linux\"\n"
+                      "    }\n"
+                      "  }\n"
+                      "}\n")
+                      .arg(internalName, displayName);
+    }
+
+    QSaveFile out(vdfPath);
+    if (!out.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("Failed writing compatibilitytool.vdf: %1").arg(out.errorString());
+        }
+        return false;
+    }
+    const QByteArray bytes = updated.toUtf8();
+    if (out.write(bytes) != bytes.size() || !out.commit()) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("Failed committing compatibilitytool.vdf: %1").arg(out.errorString());
+        }
+        return false;
+    }
+    return true;
+}
+
 const AppState* AppManager::stateFor(const QString& appId) const {
     for (const auto& st : m_states) {
         if (st.spec.id == appId) {
@@ -318,7 +395,6 @@ void AppManager::refreshLocalState(AppState& st) {
 }
 
 void AppManager::refreshDesktopAppLocalState(AppState& st) {
-    st.managedCompatPaths.clear();
     st.installPath = m_paths.appInstallDir(st.spec.installFolder);
     st.integration = DesktopIntegration::checkStatus(st.spec, m_paths);
     const QDir dir(st.installPath);
@@ -372,76 +448,35 @@ void AppManager::refreshCompatToolLocalState(AppState& st) {
     st.installedVersion.clear();
     st.installedIsPreRelease = false;
     st.installedTag.clear();
-    st.installPath.clear();
-    st.managedCompatPaths.clear();
+    st.installPath = m_paths.compatToolInstallDir(st.spec.installFolder);
     st.integration = IntegrationStatus{};
 
-    const QDir compatDir(m_paths.compatToolsDir);
-    if (!compatDir.exists() || st.spec.compatFolderRegex.isEmpty()) {
+    if (st.spec.installFolder.isEmpty()) {
         return;
     }
 
-    const QRegularExpression folderRe(st.spec.compatFolderRegex);
-    const QStringList entries = compatDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
-
-    struct FoundTool {
-        QString fullPath;
-        QString versionStr;
-        QString tag;
-        bool isPre = false;
-    };
-    QVector<FoundTool> found;
-
-    for (const QString& folder : entries) {
-        if (!folderRe.match(folder).hasMatch()) {
-            continue;
-        }
-        const QString fullPath = compatDir.filePath(folder);
-        if (!QFileInfo::exists(QDir(fullPath).filePath(st.spec.binaryRelPath))) {
-            continue;
-        }
-
-        st.managedCompatPaths.push_back(fullPath);
-
-        QString metaChannel;
-        const QString metaTag = readMetadataTag(fullPath, &metaChannel);
-        const auto verFile = readProtonVersionFile(fullPath);
-
-        FoundTool ft;
-        ft.fullPath = fullPath;
-        ft.tag = metaTag;
-        if (!metaTag.isEmpty()) {
-            ft.versionStr = metaTag;
-            ft.isPre = (metaChannel == QStringLiteral("prerelease")) ||
-                       Version::isPreReleaseTag(metaTag);
-        } else if (verFile.has_value()) {
-            ft.versionStr = *verFile;
-            ft.isPre = Version::isPreReleaseTag(*verFile) || looksLikeGitNightlySuffix(*verFile);
-        } else {
-            ft.versionStr = folder;
-            ft.isPre = Version::isPreReleaseTag(folder) || looksLikeGitNightlySuffix(folder);
-        }
-        found.push_back(std::move(ft));
-    }
-
-    if (found.isEmpty()) {
+    const QDir dir(st.installPath);
+    if (!dir.exists() || !QFileInfo::exists(dir.filePath(st.spec.binaryRelPath))) {
         return;
     }
 
-    const FoundTool* best = &found.first();
-    for (qsizetype i = 1; i < found.size(); ++i) {
-        const auto cmp = Version::compare(found[i].versionStr, best->versionStr);
-        if (cmp == VersionCompare::Newer ||
-            (cmp == VersionCompare::Unknown && found[i].fullPath > best->fullPath)) {
-            best = &found[i];
-        }
-    }
+    QString metaChannel;
+    const QString metaTag = readMetadataTag(st.installPath, &metaChannel);
+    const auto verFile = readProtonVersionFile(st.installPath);
 
     st.installed = true;
-    st.installPath = best->fullPath;
-    st.installedVersion = best->versionStr;
-    st.installedTag = best->tag;
-    st.installedIsPreRelease = best->isPre;
+    st.installedTag = metaTag;
+    if (!metaTag.isEmpty()) {
+        st.installedVersion = metaTag;
+        st.installedIsPreRelease = (metaChannel == QStringLiteral("prerelease")) ||
+                                   Version::isPreReleaseTag(metaTag);
+    } else if (verFile.has_value()) {
+        st.installedVersion = *verFile;
+        st.installedIsPreRelease = Version::isPreReleaseTag(*verFile) || looksLikeGitNightlySuffix(*verFile);
+    } else {
+        st.installedVersion = st.spec.installFolder;
+        st.installedIsPreRelease = false;
+    }
 }
 
 void AppManager::refreshLocalStates() {
@@ -595,21 +630,16 @@ void AppManager::installOrSwitch(const QString& appId, TargetChannel channel) {
     }
 
     // Refuse to replace files while the target application is running (skip own PID for self-update)
-    if (st->installed) {
-        const QStringList dirsToCheck =
-            (st->spec.kind == AppKind::SteamCompatTool) ? st->managedCompatPaths
-                                                        : QStringList{st->installPath};
-        for (const QString& d : dirsToCheck) {
-            const auto running = ProcessCheck::findRunningInDir(d, st->spec.isSelfApp);
-            if (!running.isEmpty()) {
-                const QString msg = QStringLiteral("%1 is currently running (PID %2). Close it before updating.")
-                                        .arg(st->spec.displayName)
-                                        .arg(running.first().pid);
-                st->lastError = msg;
-                emit appStateChanged(appId);
-                emit operationFinished(appId, false, msg);
-                return;
-            }
+    if (st->installed && !st->installPath.isEmpty()) {
+        const auto running = ProcessCheck::findRunningInDir(st->installPath, st->spec.isSelfApp);
+        if (!running.isEmpty()) {
+            const QString msg = QStringLiteral("%1 is currently running (PID %2). Close it before updating.")
+                                    .arg(st->spec.displayName)
+                                    .arg(running.first().pid);
+            st->lastError = msg;
+            emit appStateChanged(appId);
+            emit operationFinished(appId, false, msg);
+            return;
         }
     }
 
@@ -825,7 +855,7 @@ void AppManager::startExtraction(const QString& appId,
                 emit logMessage(appId, QStringLiteral("Extracted %1 entries (top-level '%2')")
                                            .arg(res.entriesExtracted)
                                            .arg(res.strippedPrefix));
-                finalizeInstall(appId, release, channel, asset, stagingDir, res.strippedPrefix);
+                finalizeInstall(appId, release, channel, asset, stagingDir);
             });
 
     QFuture<ExtractResult> fut = QtConcurrent::run([archivePath, stagingDir, cancelFlag]() {
@@ -891,8 +921,7 @@ void AppManager::finalizeInstall(const QString& appId,
                                  const ReleaseInfo& release,
                                  TargetChannel channel,
                                  const ReleaseAsset& asset,
-                                 const QString& stagingDir,
-                                 const QString& extractedTopLevelDir) {
+                                 const QString& stagingDir) {
     AppState* st = mutableStateFor(appId);
     if (!st) {
         return;
@@ -925,6 +954,12 @@ void AppManager::finalizeInstall(const QString& appId,
                             QStringLiteral("Staged Proton archive is missing Steam VDF manifests"));
             return;
         }
+        QString vdfErr;
+        if (!patchCompatToolVdf(stagingDir, st->spec.compatToolName, st->spec.compatToolDisplayName,
+                                &vdfErr)) {
+            finishOperation(appId, false, vdfErr);
+            return;
+        }
     }
 
     QString metaErr;
@@ -933,37 +968,23 @@ void AppManager::finalizeInstall(const QString& appId,
         return;
     }
 
-    QString targetPath;
-    if (st->spec.kind == AppKind::SteamCompatTool) {
-        QString folderName = extractedTopLevelDir.trimmed();
-        if (folderName.isEmpty() || folderName.contains(QLatin1Char('/')) ||
-            folderName == QStringLiteral(".") || folderName == QStringLiteral("..")) {
-            folderName = release.tag;
-        }
-        targetPath = m_paths.compatToolInstallDir(folderName);
-    } else {
-        targetPath = m_paths.appInstallDir(st->spec.installFolder);
-    }
+    const QString targetPath = (st->spec.kind == AppKind::SteamCompatTool)
+                                   ? m_paths.compatToolInstallDir(st->spec.installFolder)
+                                   : m_paths.appInstallDir(st->spec.installFolder);
 
-    const QStringList dirsToCheck =
-        (st->spec.kind == AppKind::SteamCompatTool) ? st->managedCompatPaths
-                                                    : QStringList{targetPath};
-    for (const QString& d : dirsToCheck) {
-        const auto running = ProcessCheck::findRunningInDir(d, st->spec.isSelfApp);
-        if (!running.isEmpty()) {
-            finishOperation(
-                appId, false,
-                QStringLiteral("%1 was started during download (PID %2). Close it and try again.")
-                    .arg(st->spec.displayName)
-                    .arg(running.first().pid));
-            return;
-        }
+    const auto running = ProcessCheck::findRunningInDir(targetPath, st->spec.isSelfApp);
+    if (!running.isEmpty()) {
+        finishOperation(
+            appId, false,
+            QStringLiteral("%1 was started during download (PID %2). Close it and try again.")
+                .arg(st->spec.displayName)
+                .arg(running.first().pid));
+        return;
     }
 
     st->operationStatus = QStringLiteral("Installing %1...").arg(release.tag);
     emit appStateChanged(appId);
 
-    const QStringList previousCompatPaths = st->managedCompatPaths;
     const bool isSelf = st->spec.isSelfApp;
     const QString newBinPath = QDir(targetPath).filePath(st->spec.binaryRelPath);
 
@@ -977,14 +998,9 @@ void AppManager::finalizeInstall(const QString& appId,
     }
 
     if (st->spec.kind == AppKind::SteamCompatTool) {
-        for (const QString& oldPath : previousCompatPaths) {
-            if (oldPath != targetPath) {
-                removePathQuietly(oldPath);
-            }
-        }
         finishOperation(appId, true,
-                        QStringLiteral("Installed %1 (%2) into compatibilitytools.d")
-                            .arg(st->spec.displayName, QFileInfo(targetPath).fileName()));
+                        QStringLiteral("Installed %1 %2 into %3 (restart Steam to apply)")
+                            .arg(st->spec.displayName, release.tag, st->spec.installFolder));
         return;
     }
 
@@ -1094,34 +1110,29 @@ void AppManager::uninstallApp(const QString& appId) {
         return;
     }
 
-    const QStringList pathsToRemove =
-        (st->spec.kind == AppKind::SteamCompatTool) ? st->managedCompatPaths
-                                                    : QStringList{st->installPath};
-
-    for (const QString& p : pathsToRemove) {
-        const auto running = ProcessCheck::findRunningInDir(p, st->spec.isSelfApp);
-        if (!running.isEmpty()) {
-            const QString msg = QStringLiteral("%1 is currently running (PID %2). Close it before uninstalling.")
-                                    .arg(st->spec.displayName)
-                                    .arg(running.first().pid);
-            st->lastError = msg;
-            emit appStateChanged(appId);
-            emit operationFinished(appId, false, msg);
-            return;
-        }
+    const QString targetPath = st->installPath;
+    const auto running = ProcessCheck::findRunningInDir(targetPath, st->spec.isSelfApp);
+    if (!running.isEmpty()) {
+        const QString msg = QStringLiteral("%1 is currently running (PID %2). Close it before uninstalling.")
+                                .arg(st->spec.displayName)
+                                .arg(running.first().pid);
+        st->lastError = msg;
+        emit appStateChanged(appId);
+        emit operationFinished(appId, false, msg);
+        return;
     }
 
     st->busy = true;
     st->operationStatus = QStringLiteral("Uninstalling...");
     emit appStateChanged(appId);
 
-    for (const QString& p : pathsToRemove) {
+    {
         std::error_code ec;
-        std::filesystem::remove_all(std::filesystem::path(p.toStdString()), ec);
+        std::filesystem::remove_all(std::filesystem::path(targetPath.toStdString()), ec);
         if (ec) {
             finishOperation(appId, false,
                             QStringLiteral("Failed to remove '%1': %2")
-                                .arg(p, QString::fromStdString(ec.message())));
+                                .arg(targetPath, QString::fromStdString(ec.message())));
             return;
         }
     }
@@ -1149,9 +1160,7 @@ QStringList AppManager::collectCleanTargets(const QString& appId) const {
     };
 
     if (st->spec.kind == AppKind::SteamCompatTool) {
-        for (const QString& p : st->managedCompatPaths) {
-            addIfExists(p);
-        }
+        addIfExists(m_paths.compatToolInstallDir(st->spec.installFolder));
     } else {
         addIfExists(m_paths.appInstallDir(st->spec.installFolder));
         if (!st->spec.desktop.desktopFileName.isEmpty()) {
@@ -1189,20 +1198,18 @@ void AppManager::cleanApp(const QString& appId) {
         return;
     }
 
-    const QStringList procDirs =
-        (st->spec.kind == AppKind::SteamCompatTool) ? st->managedCompatPaths
-                                                    : QStringList{m_paths.appInstallDir(st->spec.installFolder)};
-    for (const QString& p : procDirs) {
-        const auto running = ProcessCheck::findRunningInDir(p, st->spec.isSelfApp);
-        if (!running.isEmpty()) {
-            const QString msg = QStringLiteral("%1 is currently running (PID %2). Close it before cleaning.")
-                                    .arg(st->spec.displayName)
-                                    .arg(running.first().pid);
-            st->lastError = msg;
-            emit appStateChanged(appId);
-            emit operationFinished(appId, false, msg);
-            return;
-        }
+    const QString procDir = (st->spec.kind == AppKind::SteamCompatTool)
+                                ? m_paths.compatToolInstallDir(st->spec.installFolder)
+                                : m_paths.appInstallDir(st->spec.installFolder);
+    const auto running = ProcessCheck::findRunningInDir(procDir, st->spec.isSelfApp);
+    if (!running.isEmpty()) {
+        const QString msg = QStringLiteral("%1 is currently running (PID %2). Close it before cleaning.")
+                                .arg(st->spec.displayName)
+                                .arg(running.first().pid);
+        st->lastError = msg;
+        emit appStateChanged(appId);
+        emit operationFinished(appId, false, msg);
+        return;
     }
 
     st->busy = true;

@@ -101,8 +101,8 @@ QString Paths::appInstallDir(const QString& folderName) const {
     return QDir(appsDir).filePath(folderName);
 }
 
-QString Paths::compatToolInstallDir(const QString& versionedFolderName) const {
-    return QDir(compatToolsDir).filePath(versionedFolderName);
+QString Paths::compatToolInstallDir(const QString& folderName) const {
+    return QDir(compatToolsDir).filePath(folderName);
 }
 
 QString Paths::desktopFilePath(const QString& desktopFileName) const {

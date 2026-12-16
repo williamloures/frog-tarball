@@ -29,7 +29,7 @@ struct Paths {
     static Paths fromRoot(const QString& rootDir);
 
     QString appInstallDir(const QString& folderName) const;
-    QString compatToolInstallDir(const QString& versionedFolderName) const;
+    QString compatToolInstallDir(const QString& folderName) const;
     QString desktopFilePath(const QString& desktopFileName) const;
     QString scalableIconPath(const QString& iconName) const;
     QString pngIconPath(const QString& iconName, int size = 256) const;

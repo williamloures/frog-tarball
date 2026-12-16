@@ -668,9 +668,9 @@ void MainWindow::onUninstallApp(const QString& appId) {
     if (st->spec.kind == AppKind::SteamCompatTool) {
         prompt = QStringLiteral(
                      "Remove %1 from:\n%2\n\n"
-                     "Other compatibility tools (such as 'Proton-CachyOS Latest-x86_64_v3') will not be touched. "
+                     "Other folders in compatibilitytools.d will not be touched. "
                      "Restart Steam afterward to refresh its compatibility tool list.")
-                     .arg(st->spec.displayName, st->managedCompatPaths.join(QLatin1Char('\n')));
+                     .arg(st->spec.displayName, st->installPath);
     } else {
         prompt = QStringLiteral(
                      "Remove %1 from %2 along with its .desktop entry and icon?\n\n"
@@ -710,7 +710,7 @@ void MainWindow::onCleanApp(const QString& appId) {
     if (st->spec.id == QStringLiteral("heroic")) {
         note = QStringLiteral("\n\nNote: Downloaded game libraries (e.g. ~/Games/Heroic) are NOT deleted.");
     } else if (st->spec.kind == AppKind::SteamCompatTool) {
-        note = QStringLiteral("\n\nNote: Unmanaged compatibility tools (such as 'Proton-CachyOS Latest-x86_64_v3') are NOT deleted.");
+        note = QStringLiteral("\n\nNote: Other folders in compatibilitytools.d are NOT deleted.");
     }
 
     const auto ans = QMessageBox::warning(

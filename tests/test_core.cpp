@@ -8,12 +8,17 @@
 #include "core/Version.h"
 
 #include <QDir>
+#include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
 #include <QRegularExpression>
 #include <QTemporaryDir>
+#include <QTimer>
 #include <QtEndian>
 #include <QtTest/QtTest>
 #include <archive.h>
@@ -116,6 +121,80 @@ void writeTextFile(const QString& path, const QByteArray& data) {
     QCOMPARE(f.write(data), data.size());
 }
 
+struct MockHttpResponse {
+    QUrl effectiveUrl;
+    QByteArray body;
+    int httpStatus = 200;
+    QNetworkReply::NetworkError error = QNetworkReply::NoError;
+    QString errorString;
+};
+
+class MockNetworkReply : public QNetworkReply {
+public:
+    MockNetworkReply(const QNetworkRequest& req, const MockHttpResponse& resp, QObject* parent)
+        : QNetworkReply(parent), m_data(resp.body) {
+        setRequest(req);
+        setOperation(QNetworkAccessManager::GetOperation);
+        setUrl(resp.effectiveUrl.isValid() ? resp.effectiveUrl : req.url());
+        setAttribute(QNetworkRequest::HttpStatusCodeAttribute, resp.httpStatus);
+        if (resp.error != QNetworkReply::NoError) {
+            setError(resp.error, resp.errorString.isEmpty() ? QStringLiteral("Mock network error")
+                                                            : resp.errorString);
+        }
+        open(QIODevice::ReadOnly | QIODevice::Unbuffered);
+        QTimer::singleShot(0, this, [this]() {
+            setFinished(true);
+            emit finished();
+        });
+    }
+
+    void abort() override {}
+    qint64 bytesAvailable() const override {
+        return m_data.size() - m_offset + QIODevice::bytesAvailable();
+    }
+    bool isSequential() const override { return true; }
+
+protected:
+    qint64 readData(char* data, qint64 maxSize) override {
+        if (m_offset >= m_data.size()) {
+            return 0;
+        }
+        const qint64 n = qMin(maxSize, static_cast<qint64>(m_data.size() - m_offset));
+        memcpy(data, m_data.constData() + m_offset, static_cast<size_t>(n));
+        m_offset += n;
+        return n;
+    }
+
+private:
+    QByteArray m_data;
+    qint64 m_offset = 0;
+};
+
+class MockNetworkAccessManager : public QNetworkAccessManager {
+public:
+    QHash<QString, MockHttpResponse> routes;
+    QStringList requestedUrls;
+
+protected:
+    QNetworkReply* createRequest(Operation op,
+                                 const QNetworkRequest& req,
+                                 QIODevice* outgoingData = nullptr) override {
+        Q_UNUSED(op);
+        Q_UNUSED(outgoingData);
+        const QString urlStr = req.url().toString();
+        requestedUrls.push_back(urlStr);
+        auto it = routes.constFind(urlStr);
+        if (it != routes.constEnd()) {
+            return new MockNetworkReply(req, it.value(), this);
+        }
+        MockHttpResponse notFound;
+        notFound.httpStatus = 404;
+        notFound.error = QNetworkReply::ContentNotFoundError;
+        notFound.errorString = QStringLiteral("Not Found");
+        return new MockNetworkReply(req, notFound, this);
+    }
+};
+
 } // namespace
 
 class TestCore : public QObject {
@@ -133,6 +212,7 @@ private slots:
     void testProtonCompatToolIsolation();
     void testCleanAppAndSelfAssetRegex();
     void testTeamsForLinuxAndRecreateIntegration();
+    void testReleaseFetcherSkipsUnreleasedTagsAndVerifiesAssets();
 };
 
 void TestCore::testVersionPreReleaseAndCompare() {
@@ -194,7 +274,9 @@ void TestCore::testProtonVersionsAndCachyTagFilter() {
 
     const auto cachySpec = AppRegistry::findById(QStringLiteral("proton-cachyos"));
     QVERIFY(cachySpec.has_value());
-    const TagFilter filter{cachySpec->stableTagRegex, cachySpec->preReleaseTagRegex};
+    TagFilter filter;
+    filter.stableTagRegex = cachySpec->stableTagRegex;
+    filter.preReleaseTagRegex = cachySpec->preReleaseTagRegex;
     const RepoReleases res = ReleaseFetcher::parseAtomFeed(cachyAtom, filter);
     QVERIFY(res.error.isEmpty());
     QVERIFY(res.stable.has_value());
@@ -524,6 +606,212 @@ void TestCore::testTeamsForLinuxAndRecreateIntegration() {
     QVERIFY(cleanTargets.contains(installDir));
     QVERIFY(cleanTargets.contains(desktopPath));
     QVERIFY(cleanTargets.contains(pngPath));
+}
+
+void TestCore::testReleaseFetcherSkipsUnreleasedTagsAndVerifiesAssets() {
+    // 1. parseLatestRedirectHtml strips query params / trailing slashes cleanly
+    const auto parsedLatest = ReleaseFetcher::parseLatestRedirectHtml(
+        QStringLiteral("https://github.com/CachyOS/proton-cachyos/releases/tag/cachyos-11.0-20261203-slr/?ref=latest"),
+        R"HTML(<relative-time datetime="2026-12-13T20:00:07Z">Dec 13</relative-time>)HTML",
+        QDateTime::fromString(QStringLiteral("2026-12-16T21:00:00Z"), Qt::ISODate));
+    QVERIFY(parsedLatest.has_value());
+    QCOMPARE(parsedLatest->tag, QStringLiteral("cachyos-11.0-20261203-slr"));
+    QCOMPARE(parsedLatest->ageStr, QStringLiteral("3d"));
+
+    // 2. hasMatchingAsset checks regex against parsed assets
+    const auto cachy = AppRegistry::findById(QStringLiteral("proton-cachyos"));
+    QVERIFY(cachy.has_value());
+    QVERIFY(cachy->useLatestRedirectForStable);
+    QVERIFY(!ReleaseFetcher::hasMatchingAsset({}, cachy->assetRegex));
+    QVERIFY(!ReleaseFetcher::hasMatchingAsset(
+        {ReleaseAsset{QStringLiteral("proton-cachyos-11.0-20261204-slr-arm64.tar.xz"), {}, {}}},
+        cachy->assetRegex));
+    QVERIFY(ReleaseFetcher::hasMatchingAsset(
+        {ReleaseAsset{QStringLiteral("proton-cachyos-11.0-20261203-slr-x86_64_v3.tar.xz"), {}, {}}},
+        cachy->assetRegex));
+
+    const QByteArray cachyAtomWithUnreleasedTag = R"XML(<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <title>Snapshot 11.0-20261206-nightly</title>
+    <link rel="alternate" href="/CachyOS/proton-cachyos/releases/tag/cachyos-11.0-20261206-nightly"/>
+    <updated>2026-12-16T19:00:00Z</updated>
+  </entry>
+  <entry>
+    <title>Snapshot 11.0-20261205-nightly</title>
+    <link rel="alternate" href="/CachyOS/proton-cachyos/releases/tag/cachyos-11.0-20261205-nightly"/>
+    <updated>2026-12-16T16:26:13Z</updated>
+  </entry>
+  <entry>
+    <title>cachyos-11.0-20261204-slr: * Proton (SLR and Native)</title>
+    <link rel="alternate" href="/CachyOS/proton-cachyos/releases/tag/cachyos-11.0-20261204-slr"/>
+    <updated>2026-12-16T18:45:55Z</updated>
+  </entry>
+  <entry>
+    <title>cachyos-11.0-20261204-native</title>
+    <link rel="alternate" href="/CachyOS/proton-cachyos/releases/tag/cachyos-11.0-20261204-native"/>
+    <updated>2026-12-16T18:48:29Z</updated>
+  </entry>
+  <entry>
+    <title>cachyos-11.0-20261203-slr</title>
+    <link rel="alternate" href="/CachyOS/proton-cachyos/releases/tag/cachyos-11.0-20261203-slr"/>
+    <updated>2026-12-13T20:00:52Z</updated>
+  </entry>
+</feed>)XML";
+
+    const QByteArray emptySourceOnlyAssets = R"HTML(
+<li class="Box-row"><a href="/CachyOS/proton-cachyos/archive/refs/tags/cachyos-11.0-20261204-slr.tar.gz">Source code</a></li>)HTML";
+    const QByteArray arm64OnlyAssets = R"HTML(
+<li class="Box-row"><a href="/CachyOS/proton-cachyos/releases/download/cachyos-11.0-20261204-slr/proton-cachyos-11.0-20261204-slr-arm64.tar.xz">arm64</a></li>)HTML";
+    const QByteArray valid20261203Assets = R"HTML(
+<li class="Box-row"><a href="/CachyOS/proton-cachyos/releases/download/cachyos-11.0-20261203-slr/proton-cachyos-11.0-20261203-slr-x86_64_v3.tar.xz">v3</a></li>)HTML";
+    const QByteArray valid20261205NightlyAssets = R"HTML(
+<li class="Box-row"><a href="/CachyOS/proton-cachyos/releases/download/cachyos-11.0-20261205-nightly/proton-cachyos-11.0-20261205-base-1-gf629667a-x86_64_v3.tar.xz">nightly v3</a></li>)HTML";
+
+    auto runFetch = [](MockNetworkAccessManager& nam, const QString& repo, const TagFilter& filter) {
+        ReleaseFetcher fetcher(&nam);
+        RepoReleases out;
+        QEventLoop loop;
+        fetcher.fetchRepoReleases(repo, filter, [&](RepoReleases res) {
+            out = std::move(res);
+            loop.quit();
+        });
+        loop.exec();
+        return out;
+    };
+
+    const TagFilter cachyFilter{
+        cachy->stableTagRegex,
+        cachy->preReleaseTagRegex,
+        cachy->assetRegex,
+        cachy->trackPreReleases,
+        cachy->useLatestRedirectForStable,
+        cachy->allowAtomStableFallback,
+    };
+
+    auto makeOk = [](const QByteArray& body, const QUrl& effectiveUrl = {}) {
+        MockHttpResponse resp;
+        resp.effectiveUrl = effectiveUrl;
+        resp.body = body;
+        return resp;
+    };
+
+    // 3. Exact Proton-CachyOS live scenario:
+    //    - /releases/latest points to 20261203-slr (with valid v3 tarball)
+    //    - releases.atom contains unreleased tag 20261204-slr (no assets) and in-progress 20261206-nightly (no assets)
+    {
+        MockNetworkAccessManager nam;
+        nam.routes.insert(
+            QStringLiteral("https://github.com/CachyOS/proton-cachyos/releases/latest"),
+            makeOk(R"HTML(<relative-time datetime="2026-12-13T20:00:07Z">Dec 13</relative-time>)HTML",
+                   QUrl(QStringLiteral("https://github.com/CachyOS/proton-cachyos/releases/tag/cachyos-11.0-20261203-slr"))));
+        nam.routes.insert(
+            QStringLiteral("https://github.com/CachyOS/proton-cachyos/releases.atom"),
+            makeOk(cachyAtomWithUnreleasedTag));
+        nam.routes.insert(
+            QStringLiteral("https://github.com/CachyOS/proton-cachyos/releases/expanded_assets/cachyos-11.0-20261203-slr"),
+            makeOk(valid20261203Assets));
+        nam.routes.insert(
+            QStringLiteral("https://github.com/CachyOS/proton-cachyos/releases/expanded_assets/cachyos-11.0-20261204-slr"),
+            makeOk(emptySourceOnlyAssets));
+        nam.routes.insert(
+            QStringLiteral("https://github.com/CachyOS/proton-cachyos/releases/expanded_assets/cachyos-11.0-20261206-nightly"),
+            makeOk(emptySourceOnlyAssets));
+        nam.routes.insert(
+            QStringLiteral("https://github.com/CachyOS/proton-cachyos/releases/expanded_assets/cachyos-11.0-20261205-nightly"),
+            makeOk(valid20261205NightlyAssets));
+
+        const RepoReleases res = runFetch(nam, cachy->githubRepo, cachyFilter);
+        QVERIFY2(res.error.isEmpty(), qPrintable(res.error));
+        QVERIFY(res.stable.has_value());
+        QCOMPARE(res.stable->tag, QStringLiteral("cachyos-11.0-20261203-slr"));
+        QVERIFY(res.preRelease.has_value());
+        QCOMPARE(res.preRelease->tag, QStringLiteral("cachyos-11.0-20261205-nightly"));
+        // 20261204-slr should never even have been queried because /releases/latest succeeded
+        QVERIFY(!nam.requestedUrls.contains(QStringLiteral(
+            "https://github.com/CachyOS/proton-cachyos/releases/expanded_assets/cachyos-11.0-20261204-slr")));
+    }
+
+    // 4. Fallback scenario: /releases/latest was published early with only arm64 (no x86_64_v3 yet)
+    //    -> must skip 20261204-slr and fall back to 20261203-slr from releases.atom
+    {
+        MockNetworkAccessManager nam;
+        nam.routes.insert(
+            QStringLiteral("https://github.com/CachyOS/proton-cachyos/releases/latest"),
+            makeOk(R"HTML(<relative-time datetime="2026-12-16T18:45:55Z">Dec 16</relative-time>)HTML",
+                   QUrl(QStringLiteral("https://github.com/CachyOS/proton-cachyos/releases/tag/cachyos-11.0-20261204-slr"))));
+        nam.routes.insert(
+            QStringLiteral("https://github.com/CachyOS/proton-cachyos/releases.atom"),
+            makeOk(cachyAtomWithUnreleasedTag));
+        nam.routes.insert(
+            QStringLiteral("https://github.com/CachyOS/proton-cachyos/releases/expanded_assets/cachyos-11.0-20261204-slr"),
+            makeOk(arm64OnlyAssets));
+        nam.routes.insert(
+            QStringLiteral("https://github.com/CachyOS/proton-cachyos/releases/expanded_assets/cachyos-11.0-20261203-slr"),
+            makeOk(valid20261203Assets));
+        nam.routes.insert(
+            QStringLiteral("https://github.com/CachyOS/proton-cachyos/releases/expanded_assets/cachyos-11.0-20261206-nightly"),
+            makeOk(emptySourceOnlyAssets));
+        nam.routes.insert(
+            QStringLiteral("https://github.com/CachyOS/proton-cachyos/releases/expanded_assets/cachyos-11.0-20261205-nightly"),
+            makeOk(valid20261205NightlyAssets));
+
+        const RepoReleases res = runFetch(nam, cachy->githubRepo, cachyFilter);
+        QVERIFY2(res.error.isEmpty(), qPrintable(res.error));
+        QVERIFY(res.stable.has_value());
+        QCOMPARE(res.stable->tag, QStringLiteral("cachyos-11.0-20261203-slr"));
+        QVERIFY(res.preRelease.has_value());
+        QCOMPARE(res.preRelease->tag, QStringLiteral("cachyos-11.0-20261205-nightly"));
+    }
+
+    // 5. Teams for Linux strict latest mode: never queries releases.atom even if latest lacks x86_64 asset
+    {
+        const auto teams = AppRegistry::findById(QStringLiteral("teams-for-linux"));
+        QVERIFY(teams.has_value());
+        QVERIFY(!teams->allowAtomStableFallback);
+
+        const TagFilter teamsFilter{
+            teams->stableTagRegex,
+            teams->preReleaseTagRegex,
+            teams->assetRegex,
+            teams->trackPreReleases,
+            teams->useLatestRedirectForStable,
+            teams->allowAtomStableFallback,
+        };
+
+        MockNetworkAccessManager nam;
+        nam.routes.insert(
+            QStringLiteral("https://github.com/IsmaelMartinez/teams-for-linux/releases/latest"),
+            makeOk(R"HTML(<relative-time datetime="2026-12-16T10:00:00Z">Dec 16</relative-time>)HTML",
+                   QUrl(QStringLiteral("https://github.com/IsmaelMartinez/teams-for-linux/releases/tag/v2.36.0"))));
+        nam.routes.insert(
+            QStringLiteral("https://github.com/IsmaelMartinez/teams-for-linux/releases/expanded_assets/v2.36.0"),
+            makeOk(R"HTML(<li class="Box-row"><a href="/IsmaelMartinez/teams-for-linux/releases/download/v2.36.0/teams-for-linux-2.36.0-arm64.tar.gz">arm64</a></li>)HTML"));
+
+        const RepoReleases res = runFetch(nam, teams->githubRepo, teamsFilter);
+        QVERIFY(res.error.isEmpty());
+        QVERIFY(!res.stable.has_value());
+        QVERIFY(!nam.requestedUrls.contains(
+            QStringLiteral("https://github.com/IsmaelMartinez/teams-for-linux/releases.atom")));
+    }
+
+    // 6. Network outage reports an error cleanly
+    {
+        MockNetworkAccessManager nam;
+        MockHttpResponse netErr;
+        netErr.httpStatus = 0;
+        netErr.error = QNetworkReply::HostNotFoundError;
+        netErr.errorString = QStringLiteral("Host github.com not found");
+        nam.routes.insert(
+            QStringLiteral("https://github.com/CachyOS/proton-cachyos/releases/latest"), netErr);
+        nam.routes.insert(
+            QStringLiteral("https://github.com/CachyOS/proton-cachyos/releases.atom"), netErr);
+
+        const RepoReleases res = runFetch(nam, cachy->githubRepo, cachyFilter);
+        QVERIFY(!res.stable.has_value());
+        QVERIFY(!res.preRelease.has_value());
+        QVERIFY(!res.error.isEmpty());
+    }
 }
 
 QTEST_MAIN(TestCore)

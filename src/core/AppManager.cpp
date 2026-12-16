@@ -533,7 +533,10 @@ void AppManager::checkApp(const QString& appId) {
     const TagFilter filter{
         st->spec.stableTagRegex,
         st->spec.preReleaseTagRegex,
+        st->spec.assetRegex,
+        st->spec.trackPreReleases,
         st->spec.useLatestRedirectForStable,
+        st->spec.allowAtomStableFallback,
     };
 
     m_fetcher.fetchRepoReleases(repo, filter, [this, appId](RepoReleases res) {

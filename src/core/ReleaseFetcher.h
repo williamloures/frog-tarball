@@ -13,7 +13,10 @@ namespace tu {
 struct TagFilter {
     QString stableTagRegex;
     QString preReleaseTagRegex;
-    bool useLatestRedirectForStable = false;
+    QString assetRegex;
+    bool trackPreReleases = true;
+    bool useLatestRedirectForStable = true;
+    bool allowAtomStableFallback = true;
 };
 
 struct ReleaseInfo {
@@ -23,6 +26,13 @@ struct ReleaseInfo {
     QString isoUtc;    // yyyy-MM-ddTHH:mm:ssZ
     QString htmlUrl;
     bool isPreRelease = false;
+};
+
+struct AtomCandidates {
+    QVector<ReleaseInfo> stable;
+    QVector<ReleaseInfo> preRelease;
+    bool hadEntries = false;
+    QString error;
 };
 
 struct RepoReleases {
@@ -41,6 +51,7 @@ struct ReleaseAsset {
 struct AssetsResult {
     QVector<ReleaseAsset> assets;
     QString error;
+    bool networkError = false;
 };
 
 class ReleaseFetcher : public QObject {
@@ -48,8 +59,9 @@ class ReleaseFetcher : public QObject {
 public:
     explicit ReleaseFetcher(QNetworkAccessManager* nam, QObject* parent = nullptr);
 
-    // Fetches latest stable + latest pre-release for a GitHub repo via releases.atom
-    // (with /releases/latest HTML fallback when no custom stableTagRegex is set and all Atom entries are pre-releases).
+    // Fetches latest stable (via /releases/latest so unreleased git tags are ignored) and
+    // optional latest pre-release (via releases.atom), verifying via /releases/expanded_assets/<tag>
+    // that each selected release actually has a downloadable asset matching filter.assetRegex.
     void fetchRepoReleases(const QString& repo,
                            const TagFilter& filter,
                            std::function<void(RepoReleases)> callback);
@@ -61,6 +73,10 @@ public:
                             std::function<void(AssetsResult)> callback);
 
     // Pure helpers (unit-testable offline)
+    static AtomCandidates parseAtomFeedCandidates(const QByteArray& xmlData,
+                                                  const TagFilter& filter = {},
+                                                  const QDateTime& nowUtc = QDateTime::currentDateTimeUtc(),
+                                                  int maxPerChannel = 5);
     static RepoReleases parseAtomFeed(const QByteArray& xmlData,
                                       const TagFilter& filter = {},
                                       const QDateTime& nowUtc = QDateTime::currentDateTimeUtc());
@@ -70,6 +86,8 @@ public:
         const QDateTime& nowUtc = QDateTime::currentDateTimeUtc());
     static QVector<ReleaseAsset> parseExpandedAssetsHtml(const QString& repo,
                                                          const QByteArray& htmlData);
+    static bool hasMatchingAsset(const QVector<ReleaseAsset>& assets,
+                                 const QString& assetRegex);
     static void formatDateAndAge(const QString& isoTimestamp,
                                  QString& dateStrOut,
                                  QString& ageStrOut,

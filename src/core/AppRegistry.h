@@ -63,7 +63,11 @@ struct AppSpec {
 
     bool stripTopLevelDir = true;
     bool trackPreReleases = true;
-    bool useLatestRedirectForStable = false;
+    // Always resolve stable via /releases/latest (skips unreleased git tags & drafts in releases.atom).
+    bool useLatestRedirectForStable = true;
+    // Whether to fall back to releases.atom stable candidates if /releases/latest lacks a matching asset.
+    // Disabled for repos whose GitHub pre-releases use plain semver tags (e.g. teams-for-linux).
+    bool allowAtomStableFallback = true;
     VersionDetector detector = VersionDetector::ElectronAsar;
     DesktopSpec desktop;
     CleanSpec clean;

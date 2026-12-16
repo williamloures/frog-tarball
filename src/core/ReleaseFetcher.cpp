@@ -4,16 +4,20 @@
 
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
 #include <QRegularExpression>
+#include <QSet>
 #include <QTimeZone>
 #include <QUrl>
 #include <QXmlStreamReader>
+#include <memory>
 
 namespace tu {
 
 namespace {
 
 constexpr int kRequestTimeoutMs = 15000;
+constexpr int kMaxAtomCandidatesPerChannel = 5;
 
 QNetworkRequest makeGitHubRequest(const QUrl& url) {
     QNetworkRequest req(url);
@@ -23,6 +27,16 @@ QNetworkRequest makeGitHubRequest(const QUrl& url) {
                      QNetworkRequest::NoLessSafeRedirectPolicy);
     req.setTransferTimeout(kRequestTimeoutMs);
     return req;
+}
+
+bool isHttpNotFound(QNetworkReply* reply) {
+    if (!reply) {
+        return false;
+    }
+    if (reply->error() == QNetworkReply::ContentNotFoundError) {
+        return true;
+    }
+    return reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() == 404;
 }
 
 } // namespace
@@ -71,15 +85,17 @@ void ReleaseFetcher::formatDateAndAge(const QString& isoTimestamp,
     }
 }
 
-RepoReleases ReleaseFetcher::parseAtomFeed(const QByteArray& xmlData,
-                                           const TagFilter& filter,
-                                           const QDateTime& nowUtc) {
-    RepoReleases result;
+AtomCandidates ReleaseFetcher::parseAtomFeedCandidates(const QByteArray& xmlData,
+                                                       const TagFilter& filter,
+                                                       const QDateTime& nowUtc,
+                                                       int maxPerChannel) {
+    AtomCandidates result;
     if (xmlData.trimmed().isEmpty()) {
         result.error = QStringLiteral("Empty Atom feed response");
         return result;
     }
 
+    const int limit = qMax(1, maxPerChannel);
     const bool hasCustomStable = !filter.stableTagRegex.isEmpty();
     const bool hasCustomPre = !filter.preReleaseTagRegex.isEmpty();
     const QRegularExpression stableRe(filter.stableTagRegex);
@@ -91,6 +107,7 @@ RepoReleases ReleaseFetcher::parseAtomFeed(const QByteArray& xmlData,
     QString href;
     QString updated;
     QString published;
+    QSet<QString> seenTags;
 
     auto finishEntry = [&]() {
         result.hadEntries = true;
@@ -108,9 +125,10 @@ RepoReleases ReleaseFetcher::parseAtomFeed(const QByteArray& xmlData,
             tag = title.trimmed();
         }
 
-        if (tag.isEmpty()) {
+        if (tag.isEmpty() || seenTags.contains(tag)) {
             return;
         }
+        seenTags.insert(tag);
 
         const QString iso = !updated.isEmpty() ? updated : published;
         ReleaseInfo info;
@@ -135,12 +153,12 @@ RepoReleases ReleaseFetcher::parseAtomFeed(const QByteArray& xmlData,
             }
         }
 
-        if (matchedPre && !result.preRelease.has_value()) {
+        if (matchedPre && result.preRelease.size() < limit) {
             info.isPreRelease = true;
-            result.preRelease = info;
-        } else if (matchedStable && !result.stable.has_value()) {
+            result.preRelease.push_back(std::move(info));
+        } else if (matchedStable && result.stable.size() < limit) {
             info.isPreRelease = false;
-            result.stable = info;
+            result.stable.push_back(std::move(info));
         }
     };
 
@@ -175,15 +193,31 @@ RepoReleases ReleaseFetcher::parseAtomFeed(const QByteArray& xmlData,
                 finishEntry();
                 inEntry = false;
                 const bool wantPre = hasCustomPre || !hasCustomStable;
-                if (result.stable.has_value() && (!wantPre || result.preRelease.has_value())) {
+                if (result.stable.size() >= limit && (!wantPre || result.preRelease.size() >= limit)) {
                     break;
                 }
             }
         }
     }
 
-    if (xml.hasError() && !result.stable.has_value() && !result.preRelease.has_value()) {
+    if (xml.hasError() && result.stable.isEmpty() && result.preRelease.isEmpty()) {
         result.error = QStringLiteral("XML parse error: %1").arg(xml.errorString());
+    }
+    return result;
+}
+
+RepoReleases ReleaseFetcher::parseAtomFeed(const QByteArray& xmlData,
+                                           const TagFilter& filter,
+                                           const QDateTime& nowUtc) {
+    const AtomCandidates candidates = parseAtomFeedCandidates(xmlData, filter, nowUtc, 1);
+    RepoReleases result;
+    result.hadEntries = candidates.hadEntries;
+    result.error = candidates.error;
+    if (!candidates.stable.isEmpty()) {
+        result.stable = candidates.stable.first();
+    }
+    if (!candidates.preRelease.isEmpty()) {
+        result.preRelease = candidates.preRelease.first();
     }
     return result;
 }
@@ -192,14 +226,27 @@ std::optional<ReleaseInfo> ReleaseFetcher::parseLatestRedirectHtml(
     const QString& effectiveUrl,
     const QByteArray& htmlData,
     const QDateTime& nowUtc) {
+    const QUrl parsedUrl(effectiveUrl);
+    const QString path = parsedUrl.isValid() && !parsedUrl.path().isEmpty()
+                             ? parsedUrl.path()
+                             : effectiveUrl;
     const QString marker = QStringLiteral("/releases/tag/");
-    const qsizetype idx = effectiveUrl.lastIndexOf(marker);
+    const qsizetype idx = path.lastIndexOf(marker);
     if (idx < 0) {
         return std::nullopt;
     }
 
+    QString rawTag = path.mid(idx + marker.size());
+    while (rawTag.endsWith(QLatin1Char('/'))) {
+        rawTag.chop(1);
+    }
+    const QString decodedTag = QUrl::fromPercentEncoding(rawTag.toUtf8());
+    if (decodedTag.isEmpty()) {
+        return std::nullopt;
+    }
+
     ReleaseInfo info;
-    info.tag = QUrl::fromPercentEncoding(effectiveUrl.mid(idx + marker.size()).toUtf8());
+    info.tag = decodedTag;
     info.htmlUrl = effectiveUrl;
     info.isPreRelease = false;
 
@@ -260,81 +307,278 @@ QVector<ReleaseAsset> ReleaseFetcher::parseExpandedAssetsHtml(const QString& rep
     return out;
 }
 
+bool ReleaseFetcher::hasMatchingAsset(const QVector<ReleaseAsset>& assets,
+                                      const QString& assetRegex) {
+    if (assets.isEmpty()) {
+        return false;
+    }
+    if (assetRegex.isEmpty()) {
+        return true;
+    }
+    const QRegularExpression re(assetRegex);
+    for (const auto& asset : assets) {
+        if (re.match(asset.fileName).hasMatch()) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void ReleaseFetcher::fetchRepoReleases(const QString& repo,
                                        const TagFilter& filter,
                                        std::function<void(RepoReleases)> callback) {
-    if (filter.useLatestRedirectForStable) {
-        const QUrl latestUrl(QStringLiteral("https://github.com/%1/releases/latest").arg(repo));
-        QNetworkReply* latestReply = m_nam->get(makeGitHubRequest(latestUrl));
-        connect(latestReply, &QNetworkReply::finished, this,
-                [latestReply, filter, cb = std::move(callback)]() mutable {
-                    latestReply->deleteLater();
-                    RepoReleases out;
-                    if (latestReply->error() != QNetworkReply::NoError) {
-                        out.error = QStringLiteral("Network error fetching latest release: %1")
-                                        .arg(latestReply->errorString());
-                        cb(std::move(out));
+    struct FetchJob : std::enable_shared_from_this<FetchJob> {
+        QPointer<ReleaseFetcher> fetcher;
+        QNetworkAccessManager* nam = nullptr;
+        QString repo;
+        TagFilter filter;
+        std::function<void(RepoReleases)> callback;
+
+        bool latestDone = false;
+        bool atomDone = false;
+        bool atomRequested = false;
+
+        std::optional<ReleaseInfo> latestStableCandidate;
+        QString latestError;
+        AtomCandidates atom;
+
+        bool verificationStarted = false;
+        bool stableVerifyDone = false;
+        bool preVerifyDone = false;
+        bool finished = false;
+
+        QVector<ReleaseInfo> stableQueue;
+        QSet<QString> stableQueuedTags;
+        qsizetype stableIdx = 0;
+        std::optional<ReleaseInfo> verifiedStable;
+        QString stableVerifyError;
+
+        QVector<ReleaseInfo> preQueue;
+        qsizetype preIdx = 0;
+        std::optional<ReleaseInfo> verifiedPre;
+        QString preVerifyError;
+
+        void start() {
+            if (filter.useLatestRedirectForStable) {
+                fetchLatest();
+                if (filter.trackPreReleases) {
+                    fetchAtom([job = shared_from_this()]() {
+                        job->beginVerificationIfReady();
+                    });
+                } else {
+                    atomDone = true;
+                }
+            } else {
+                latestDone = true;
+                fetchAtom([job = shared_from_this()]() {
+                    job->beginVerificationIfReady();
+                });
+            }
+        }
+
+        void fetchLatest() {
+            const QUrl latestUrl(QStringLiteral("https://github.com/%1/releases/latest").arg(repo));
+            QNetworkReply* reply = nam->get(makeGitHubRequest(latestUrl));
+            QObject::connect(reply, &QNetworkReply::finished, fetcher,
+                             [job = shared_from_this(), reply]() {
+                                 reply->deleteLater();
+                                 if (!job->fetcher || job->finished) {
+                                     return;
+                                 }
+                                 if (reply->error() != QNetworkReply::NoError) {
+                                     if (!isHttpNotFound(reply)) {
+                                         job->latestError =
+                                             QStringLiteral("Network error fetching latest release: %1")
+                                                 .arg(reply->errorString());
+                                     }
+                                 } else {
+                                     const QString effUrl = reply->url().toString();
+                                     if (auto stable = parseLatestRedirectHtml(effUrl, reply->readAll());
+                                         stable.has_value()) {
+                                         if (job->filter.stableTagRegex.isEmpty() ||
+                                             QRegularExpression(job->filter.stableTagRegex)
+                                                 .match(stable->tag)
+                                                 .hasMatch()) {
+                                             job->latestStableCandidate = std::move(stable);
+                                         }
+                                     }
+                                 }
+                                 job->latestDone = true;
+                                 job->beginVerificationIfReady();
+                             });
+        }
+
+        void fetchAtom(std::function<void()> onDone) {
+            atomRequested = true;
+            const QUrl atomUrl(QStringLiteral("https://github.com/%1/releases.atom").arg(repo));
+            QNetworkReply* reply = nam->get(makeGitHubRequest(atomUrl));
+            QObject::connect(reply, &QNetworkReply::finished, fetcher,
+                             [job = shared_from_this(), reply, done = std::move(onDone)]() mutable {
+                                 reply->deleteLater();
+                                 if (!job->fetcher || job->finished) {
+                                     return;
+                                 }
+                                 if (reply->error() != QNetworkReply::NoError) {
+                                     job->atom.error =
+                                         QStringLiteral("Network error fetching releases: %1")
+                                             .arg(reply->errorString());
+                                 } else {
+                                     job->atom = parseAtomFeedCandidates(reply->readAll(),
+                                                                         job->filter,
+                                                                         QDateTime::currentDateTimeUtc(),
+                                                                         kMaxAtomCandidatesPerChannel);
+                                 }
+                                 job->atomDone = true;
+                                 done();
+                             });
+        }
+
+        void appendStableCandidate(const ReleaseInfo& info) {
+            if (stableQueuedTags.contains(info.tag)) {
+                return;
+            }
+            stableQueuedTags.insert(info.tag);
+            stableQueue.push_back(info);
+        }
+
+        void beginVerificationIfReady() {
+            if (verificationStarted || !latestDone || !atomDone) {
+                return;
+            }
+            verificationStarted = true;
+
+            if (latestStableCandidate.has_value()) {
+                appendStableCandidate(*latestStableCandidate);
+            }
+            if (atomRequested && atom.error.isEmpty() &&
+                (!filter.useLatestRedirectForStable || filter.allowAtomStableFallback)) {
+                for (const auto& cand : atom.stable) {
+                    appendStableCandidate(cand);
+                }
+            }
+            if (filter.trackPreReleases && atomRequested && atom.error.isEmpty()) {
+                preQueue = atom.preRelease;
+            }
+
+            verifyChannel(false);
+            verifyChannel(true);
+        }
+
+        void verifyChannel(bool isPreRelease) {
+            if (!fetcher || finished) {
+                return;
+            }
+
+            auto& queue = isPreRelease ? preQueue : stableQueue;
+            auto& idx = isPreRelease ? preIdx : stableIdx;
+
+            if (idx >= queue.size()) {
+                // If /releases/latest yielded no downloadable stable release and we haven't
+                // fetched releases.atom yet, lazily fetch Atom candidates when permitted.
+                if (!isPreRelease && !atomRequested && filter.allowAtomStableFallback &&
+                    latestError.isEmpty()) {
+                    fetchAtom([job = shared_from_this()]() {
+                        if (!job->fetcher || job->finished) {
+                            return;
+                        }
+                        if (job->atom.error.isEmpty()) {
+                            for (const auto& cand : job->atom.stable) {
+                                job->appendStableCandidate(cand);
+                            }
+                        }
+                        if (job->stableIdx < job->stableQueue.size()) {
+                            job->verifyChannel(false);
+                        } else {
+                            job->stableVerifyDone = true;
+                            job->maybeFinish();
+                        }
+                    });
+                    return;
+                }
+
+                if (isPreRelease) {
+                    preVerifyDone = true;
+                } else {
+                    stableVerifyDone = true;
+                }
+                maybeFinish();
+                return;
+            }
+
+            const ReleaseInfo candidate = queue[idx++];
+            fetcher->fetchReleaseAssets(
+                repo, candidate.tag,
+                [job = shared_from_this(), isPreRelease, candidate](AssetsResult assetsRes) {
+                    if (!job->fetcher || job->finished) {
                         return;
                     }
-                    const QString effUrl = latestReply->url().toString();
-                    if (auto stable = parseLatestRedirectHtml(effUrl, latestReply->readAll());
-                        stable.has_value()) {
-                        if (filter.stableTagRegex.isEmpty() ||
-                            QRegularExpression(filter.stableTagRegex).match(stable->tag).hasMatch()) {
-                            out.hadEntries = true;
-                            out.stable = std::move(stable);
+                    if (assetsRes.networkError) {
+                        if (isPreRelease) {
+                            job->preVerifyError = assetsRes.error;
+                            job->preVerifyDone = true;
+                        } else {
+                            job->stableVerifyError = assetsRes.error;
+                            job->stableVerifyDone = true;
                         }
-                    } else {
-                        out.error = QStringLiteral("Could not determine latest stable release tag");
+                        job->maybeFinish();
+                        return;
                     }
-                    cb(std::move(out));
+
+                    if (hasMatchingAsset(assetsRes.assets, job->filter.assetRegex)) {
+                        if (isPreRelease) {
+                            job->verifiedPre = candidate;
+                            job->preVerifyDone = true;
+                        } else {
+                            job->verifiedStable = candidate;
+                            job->stableVerifyDone = true;
+                        }
+                        job->maybeFinish();
+                        return;
+                    }
+
+                    // Tag exists without a matching downloadable tarball (e.g. bare Git tag
+                    // or CI build still in progress) — skip it and try the next candidate.
+                    job->verifyChannel(isPreRelease);
                 });
-        return;
-    }
+        }
 
-    const QUrl atomUrl(QStringLiteral("https://github.com/%1/releases.atom").arg(repo));
-    QNetworkReply* reply = m_nam->get(makeGitHubRequest(atomUrl));
+        void maybeFinish() {
+            if (finished || !stableVerifyDone || !preVerifyDone) {
+                return;
+            }
+            finished = true;
 
-    connect(reply, &QNetworkReply::finished, this,
-            [this, reply, repo, filter, cb = std::move(callback)]() mutable {
-                reply->deleteLater();
-                if (reply->error() != QNetworkReply::NoError) {
-                    RepoReleases err;
-                    err.error = QStringLiteral("Network error fetching releases: %1").arg(reply->errorString());
-                    cb(std::move(err));
-                    return;
+            RepoReleases out;
+            out.stable = verifiedStable;
+            out.preRelease = verifiedPre;
+            out.hadEntries = latestStableCandidate.has_value() || atom.hadEntries;
+
+            if (!out.stable.has_value() && !out.preRelease.has_value()) {
+                if (!latestError.isEmpty()) {
+                    out.error = latestError;
+                } else if (!stableVerifyError.isEmpty()) {
+                    out.error = stableVerifyError;
+                } else if (!atom.error.isEmpty()) {
+                    out.error = atom.error;
+                } else if (!preVerifyError.isEmpty()) {
+                    out.error = preVerifyError;
                 }
+            }
 
-                RepoReleases parsed = parseAtomFeed(reply->readAll(), filter);
-                if (!parsed.error.isEmpty()) {
-                    cb(std::move(parsed));
-                    return;
-                }
+            if (callback) {
+                auto cb = std::move(callback);
+                cb(std::move(out));
+            }
+        }
+    };
 
-                // If the Atom feed only contained pre-releases, fall back to /releases/latest
-                if (!parsed.stable.has_value() && parsed.hadEntries) {
-                    const QUrl latestUrl(QStringLiteral("https://github.com/%1/releases/latest").arg(repo));
-                    QNetworkReply* latestReply = m_nam->get(makeGitHubRequest(latestUrl));
-                    connect(latestReply, &QNetworkReply::finished, this,
-                            [latestReply, filter, parsed = std::move(parsed), cb = std::move(cb)]() mutable {
-                                latestReply->deleteLater();
-                                if (latestReply->error() == QNetworkReply::NoError) {
-                                    const QString effUrl = latestReply->url().toString();
-                                    if (auto stable = parseLatestRedirectHtml(effUrl, latestReply->readAll());
-                                        stable.has_value()) {
-                                        if (filter.stableTagRegex.isEmpty() ||
-                                            QRegularExpression(filter.stableTagRegex).match(stable->tag).hasMatch()) {
-                                            parsed.stable = std::move(stable);
-                                        }
-                                    }
-                                }
-                                cb(std::move(parsed));
-                            });
-                    return;
-                }
-
-                cb(std::move(parsed));
-            });
+    auto job = std::make_shared<FetchJob>();
+    job->fetcher = this;
+    job->nam = m_nam;
+    job->repo = repo;
+    job->filter = filter;
+    job->callback = std::move(callback);
+    job->start();
 }
 
 void ReleaseFetcher::fetchReleaseAssets(const QString& repo,
@@ -349,6 +593,7 @@ void ReleaseFetcher::fetchReleaseAssets(const QString& repo,
         reply->deleteLater();
         AssetsResult res;
         if (reply->error() != QNetworkReply::NoError) {
+            res.networkError = !isHttpNotFound(reply);
             res.error = QStringLiteral("Failed to fetch release assets: %1").arg(reply->errorString());
             cb(std::move(res));
             return;

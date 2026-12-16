@@ -131,9 +131,10 @@ const QVector<AppSpec>& AppRegistry::allApps() {
             .preReleaseTagRegex = QString(),
             .stripTopLevelDir = true,
             // Upstream occasionally flags plain semver tags (e.g. v2.33.0) as GitHub pre-releases;
-            // use /releases/latest redirect so we always track the true latest stable release.
+            // rely strictly on /releases/latest so we never fall back to a plain-semver pre-release in Atom.
             .trackPreReleases = false,
             .useLatestRedirectForStable = true,
+            .allowAtomStableFallback = false,
             .detector = VersionDetector::ElectronAsar,
             .desktop = DesktopSpec{
                 .desktopFileName = QStringLiteral("teams-for-linux.desktop"),

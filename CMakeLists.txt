@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(frog-tarball VERSION 0.3.0 LANGUAGES CXX)
+project(frog-tarball VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -37,6 +37,8 @@ add_library(frog_tarball_core STATIC
     src/core/ArchiveExtractor.cpp
     src/core/ProcessCheck.h
     src/core/ProcessCheck.cpp
+    src/core/DependencyChecker.h
+    src/core/DependencyChecker.cpp
     src/core/DesktopIntegration.h
     src/core/DesktopIntegration.cpp
     src/core/AppManager.h

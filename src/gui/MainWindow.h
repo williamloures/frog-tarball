@@ -40,6 +40,7 @@ private slots:
     void onMoveToStable(const QString& appId);
     void onRecreateIntegration(const QString& appId);
     void onRecreateAllIntegrations();
+    void onCheckDependencies(const QString& appId);
     void onOpenInstallFolder(const QString& appId);
     void onCheckApp(const QString& appId);
     void onUninstallApp(const QString& appId);

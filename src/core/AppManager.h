@@ -2,6 +2,7 @@
 
 #include "core/AppRegistry.h"
 #include "core/ArchiveExtractor.h"
+#include "core/DependencyChecker.h"
 #include "core/DesktopIntegration.h"
 #include "core/Paths.h"
 #include "core/ReleaseFetcher.h"
@@ -38,6 +39,8 @@ struct AppState {
     QString installPath;
     bool hasCleanableFiles = false;
     IntegrationStatus integration;
+    bool depChecking = false;
+    DependencyCheckResult depCheck;
 
     // Remote state
     bool checking = false;
@@ -62,6 +65,7 @@ struct AppState {
     bool canUninstall() const;
     bool canClean() const;
     bool canRecreateIntegration() const;
+    bool canCheckDependencies() const;
     bool preReleaseIsAheadOfStable() const;
     bool stableIsAheadOfInstalled() const;
     QString statusSummary() const;
@@ -85,6 +89,9 @@ public:
     // Checks GitHub releases for all apps (or one app) in parallel.
     void checkAll();
     void checkApp(const QString& appId);
+
+    // Runs an asynchronous `ldd` shared-library check on an installed DesktopApp's ELF binary.
+    void checkDependencies(const QString& appId, bool verboseLog = false);
 
     // Fetches & caches official project icons for all app cards.
     void fetchCardIcons();
@@ -161,7 +168,10 @@ private:
     void refreshDesktopAppLocalState(AppState& st);
     void refreshCompatToolLocalState(AppState& st);
     void cleanupTaskDirs(const ActiveTask& task);
-    void finishOperation(const QString& appId, bool success, const QString& message);
+    void finishOperation(const QString& appId,
+                         bool success,
+                         const QString& message,
+                         bool runDepCheck = false);
     void startDownload(const QString& appId,
                        const ReleaseInfo& release,
                        TargetChannel channel,
@@ -182,6 +192,8 @@ private:
     ReleaseFetcher m_fetcher;
     QVector<AppState> m_states;
     QHash<QString, ActiveTask> m_activeTasks;
+    QHash<QString, quint64> m_depCheckGen;
+    QHash<QString, QFuture<DependencyCheckResult>> m_depCheckFutures;
     int m_pendingChecks = 0;
 };
 

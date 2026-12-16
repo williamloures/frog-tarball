@@ -181,6 +181,11 @@ bool AppState::canRecreateIntegration() const {
            !spec.desktop.desktopFileName.isEmpty();
 }
 
+bool AppState::canCheckDependencies() const {
+    return installed && !busy && !depChecking &&
+           spec.kind == AppKind::DesktopApp && spec.checkSharedLibs;
+}
+
 bool AppState::preReleaseIsAheadOfStable() const {
     if (!latestPreRelease.has_value()) {
         return false;
@@ -262,6 +267,11 @@ AppManager::~AppManager() {
             it->extractFuture.waitForFinished();
         }
         cleanupTaskDirs(*it);
+    }
+    for (auto it = m_depCheckFutures.begin(); it != m_depCheckFutures.end(); ++it) {
+        if (it->isRunning()) {
+            it->waitForFinished();
+        }
     }
 }
 
@@ -403,6 +413,9 @@ void AppManager::refreshDesktopAppLocalState(AppState& st) {
         st.installedVersion.clear();
         st.installedIsPreRelease = false;
         st.installedTag.clear();
+        st.depChecking = false;
+        st.depCheck = DependencyCheckResult{};
+        ++m_depCheckGen[st.spec.id];
         return;
     }
 
@@ -431,6 +444,11 @@ void AppManager::refreshDesktopAppLocalState(AppState& st) {
 
     const QString binPath = dir.filePath(st.spec.binaryRelPath);
     st.installed = detectedVer.has_value() || QFileInfo::exists(binPath);
+    if (!st.installed) {
+        st.depChecking = false;
+        st.depCheck = DependencyCheckResult{};
+        ++m_depCheckGen[st.spec.id];
+    }
     st.installedVersion = detectedVer.value_or(QString());
     st.installedTag = metaTag;
 
@@ -558,6 +576,9 @@ void AppManager::checkApp(const QString& appId) {
     }
 
     refreshLocalState(*st);
+    if (st->canCheckDependencies()) {
+        checkDependencies(appId, false);
+    }
     st->checking = true;
     st->fetchError = false;
     st->fetchErrorMessage.clear();
@@ -596,6 +617,68 @@ void AppManager::checkApp(const QString& appId) {
             emit allChecksFinished();
         }
     });
+}
+
+void AppManager::checkDependencies(const QString& appId, bool verboseLog) {
+    AppState* st = mutableStateFor(appId);
+    if (!st || !st->installed || st->spec.kind != AppKind::DesktopApp || !st->spec.checkSharedLibs) {
+        return;
+    }
+
+    const QString installDir = st->installPath;
+    const QString relTarget = st->spec.lddTargetRelPath.isEmpty() ? st->spec.binaryRelPath
+                                                                  : st->spec.lddTargetRelPath;
+    const QString binPath = QDir(installDir).filePath(relTarget);
+    const QStringList ignoredLibs = st->spec.ignoredMissingLibs;
+
+    const quint64 gen = ++m_depCheckGen[appId];
+    st->depChecking = true;
+    emit appStateChanged(appId);
+
+    auto* watcher = new QFutureWatcher<DependencyCheckResult>(this);
+    connect(watcher, &QFutureWatcher<DependencyCheckResult>::finished, this,
+            [this, watcher, appId, gen, verboseLog]() {
+                const DependencyCheckResult res = watcher->result();
+                watcher->deleteLater();
+
+                if (m_depCheckGen.value(appId) != gen) {
+                    return;
+                }
+                m_depCheckFutures.remove(appId);
+
+                AppState* s = mutableStateFor(appId);
+                if (!s || !s->installed) {
+                    return;
+                }
+
+                s->depChecking = false;
+                s->depCheck = res;
+                emit appStateChanged(appId);
+
+                if (!res.error.isEmpty()) {
+                    emit logMessage(appId, QStringLiteral("Dependency check warning: %1").arg(res.error));
+                } else if (res.hasIssues()) {
+                    emit logMessage(appId,
+                                    QStringLiteral("Warning: missing shared libraries for %1: %2")
+                                        .arg(s->spec.displayName, res.summaryText()));
+                } else if (verboseLog) {
+                    if (!res.lddAvailable) {
+                        emit logMessage(appId, QStringLiteral("Dependency check skipped: 'ldd' not found in PATH"));
+                    } else if (res.skippedNotElf) {
+                        emit logMessage(appId, QStringLiteral("Dependency check skipped: binary is not an ELF executable"));
+                    } else {
+                        emit logMessage(appId,
+                                        QStringLiteral("Dependency check OK for %1 — no missing shared libraries detected")
+                                            .arg(s->spec.displayName));
+                    }
+                }
+            });
+
+    QFuture<DependencyCheckResult> fut = QtConcurrent::run([binPath, installDir, ignoredLibs]() {
+        return DependencyChecker::checkBinary(binPath, installDir, ignoredLibs);
+    });
+    m_depCheckFutures.insert(appId, fut);
+    watcher->setFuture(fut);
 }
 
 void AppManager::updateApp(const QString& appId) {
@@ -962,6 +1045,22 @@ void AppManager::finalizeInstall(const QString& appId,
         }
     }
 
+    if (st->spec.isSelfApp && st->spec.checkSharedLibs) {
+        const QString relTarget = st->spec.lddTargetRelPath.isEmpty() ? st->spec.binaryRelPath
+                                                                      : st->spec.lddTargetRelPath;
+        const QString stagedBin = QDir(stagingDir).filePath(relTarget);
+        const DependencyCheckResult stagedDeps =
+            DependencyChecker::checkBinary(stagedBin, stagingDir, st->spec.ignoredMissingLibs);
+        if (stagedDeps.checked && stagedDeps.hasIssues()) {
+            finishOperation(
+                appId, false,
+                QStringLiteral("Self-update aborted: the new %1 binary requires missing system "
+                               "dependencies (%2). Install them first and try again.")
+                    .arg(st->spec.displayName, stagedDeps.summaryText()));
+            return;
+        }
+    }
+
     QString metaErr;
     if (!writeMetadata(stagingDir, st->spec, release.tag, channel, asset.fileName, asset.sha256, &metaErr)) {
         finishOperation(appId, false, metaErr);
@@ -1029,7 +1128,8 @@ void AppManager::finalizeInstall(const QString& appId,
         }
         DesktopIntegration::refreshDesktopCaches(m_paths);
         finishOperation(appId, true,
-                        QStringLiteral("Installed %1 %2").arg(st->spec.displayName, release.tag));
+                        QStringLiteral("Installed %1 %2").arg(st->spec.displayName, release.tag),
+                        true);
         emit selfUpdateCompleted(newBinPath, release.tag);
         return;
     }
@@ -1077,14 +1177,16 @@ void AppManager::finalizeInstall(const QString& appId,
 
             DesktopIntegration::refreshDesktopCaches(m_paths);
             finishOperation(appId, true,
-                            QStringLiteral("Installed %1 %2").arg(s->spec.displayName, release.tag));
+                            QStringLiteral("Installed %1 %2").arg(s->spec.displayName, release.tag),
+                            true);
         });
         return;
     }
 
     DesktopIntegration::refreshDesktopCaches(m_paths);
     finishOperation(appId, true,
-                    QStringLiteral("Installed %1 %2").arg(st->spec.displayName, release.tag));
+                    QStringLiteral("Installed %1 %2").arg(st->spec.displayName, release.tag),
+                    true);
 }
 
 void AppManager::cancelOperation(const QString& appId) {
@@ -1524,23 +1626,32 @@ void AppManager::cleanupTaskDirs(const ActiveTask& task) {
     removePathQuietly(task.tempStagingDir);
 }
 
-void AppManager::finishOperation(const QString& appId, bool success, const QString& message) {
+void AppManager::finishOperation(const QString& appId,
+                                 bool success,
+                                 const QString& message,
+                                 bool runDepCheck) {
     if (m_activeTasks.contains(appId)) {
         cleanupTaskDirs(m_activeTasks.value(appId));
         m_activeTasks.remove(appId);
     }
 
+    bool shouldCheckDeps = false;
     if (AppState* st = mutableStateFor(appId)) {
         st->busy = false;
         st->operationStatus.clear();
         st->progressPercent = -1;
         st->lastError = success ? QString() : message;
         refreshLocalState(*st);
+        shouldCheckDeps = success && runDepCheck && st->canCheckDependencies();
         emit appStateChanged(appId);
     }
 
     emit logMessage(appId, message);
     emit operationFinished(appId, success, message);
+
+    if (shouldCheckDeps) {
+        checkDependencies(appId, false);
+    }
 }
 
 } // namespace tu

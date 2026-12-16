@@ -190,6 +190,7 @@ MainWindow::MainWindow(AppManager* manager, QWidget* parent)
     connect(m_detailWidget, &AppDetailWidget::moveToPreReleaseRequested, this, &MainWindow::onMoveToPreRelease);
     connect(m_detailWidget, &AppDetailWidget::moveToStableRequested, this, &MainWindow::onMoveToStable);
     connect(m_detailWidget, &AppDetailWidget::recreateIntegrationRequested, this, &MainWindow::onRecreateIntegration);
+    connect(m_detailWidget, &AppDetailWidget::checkDependenciesRequested, this, &MainWindow::onCheckDependencies);
     connect(m_detailWidget, &AppDetailWidget::openInstallFolderRequested, this, &MainWindow::onOpenInstallFolder);
     connect(m_detailWidget, &AppDetailWidget::checkAppRequested, this, &MainWindow::onCheckApp);
     connect(m_detailWidget, &AppDetailWidget::uninstallRequested, this, &MainWindow::onUninstallApp);
@@ -353,12 +354,19 @@ void MainWindow::updateListItem(const QString& appId) {
         const QString ver = st->installedVersion.isEmpty() ? QStringLiteral("Installed") : st->installedVersion;
         const bool brokenIntegration =
             st->spec.kind == AppKind::DesktopApp && !st->integration.isComplete();
+        const bool missingDeps =
+            st->spec.kind == AppKind::DesktopApp && st->spec.checkSharedLibs &&
+            st->depCheck.checked && st->depCheck.hasIssues();
 
         if (st->hasUpdate()) {
             const auto target = st->updateTarget();
             subtitle = QStringLiteral("%1 → %2").arg(ver, target->tag);
             badgeText = QStringLiteral("Update");
             badgeBg = QStringLiteral("#2563eb");
+        } else if (missingDeps) {
+            subtitle = QStringLiteral("%1 · Missing dependencies").arg(ver);
+            badgeText = QStringLiteral("! Deps");
+            badgeBg = QStringLiteral("#b45309");
         } else if (brokenIntegration) {
             subtitle = QStringLiteral("%1 · Integration missing").arg(ver);
             badgeText = QStringLiteral("! Setup");
@@ -437,6 +445,13 @@ void MainWindow::onListContextMenu(const QPoint& pos) {
             menu.addAction(QIcon::fromTheme(QStringLiteral("tools-wizard")),
                            QStringLiteral("Recreate Desktop Integration"),
                            this, [this, appId]() { onRecreateIntegration(appId); });
+            if (st->spec.checkSharedLibs) {
+                QAction* depsAct = menu.addAction(
+                    QIcon::fromTheme(QStringLiteral("dialog-information")),
+                    QStringLiteral("Check Dependencies"),
+                    this, [this, appId]() { onCheckDependencies(appId); });
+                depsAct->setEnabled(st->canCheckDependencies());
+            }
         }
         menu.addAction(QIcon::fromTheme(QStringLiteral("folder-open")),
                        QStringLiteral("Open Install Folder"),
@@ -658,6 +673,17 @@ void MainWindow::onOpenInstallFolder(const QString& appId) {
 void MainWindow::onCheckApp(const QString& appId) {
     statusBar()->showMessage(QStringLiteral("Checking GitHub releases..."));
     m_manager->checkApp(appId);
+}
+
+void MainWindow::onCheckDependencies(const QString& appId) {
+    const AppState* st = m_manager->stateFor(appId);
+    if (!st || !st->canCheckDependencies()) {
+        return;
+    }
+    statusBar()->showMessage(
+        QStringLiteral("Checking shared library dependencies for %1...").arg(st->spec.displayName),
+        4000);
+    m_manager->checkDependencies(appId, true);
 }
 
 void MainWindow::onUninstallApp(const QString& appId) {

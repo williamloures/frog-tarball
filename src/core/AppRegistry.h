@@ -69,6 +69,12 @@ struct AppSpec {
     // Whether to fall back to releases.atom stable candidates if /releases/latest lacks a matching asset.
     // Disabled for repos whose GitHub pre-releases use plain semver tags (e.g. teams-for-linux).
     bool allowAtomStableFallback = true;
+    // Run advisory `ldd` shared-library checks on installed DesktopApp ELF binaries (ignored for SteamCompatTool).
+    bool checkSharedLibs = true;
+    // Optional relative path to the ELF binary to inspect with `ldd` (defaults to binaryRelPath when empty).
+    QString lddTargetRelPath = {};
+    // Optional allowlist of library sonames to ignore if a curated app has known harmless `ldd` false positives.
+    QStringList ignoredMissingLibs = {};
     VersionDetector detector = VersionDetector::ElectronAsar;
     DesktopSpec desktop;
     CleanSpec clean;

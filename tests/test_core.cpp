@@ -2,6 +2,7 @@
 #include "core/AppRegistry.h"
 #include "core/ArchiveExtractor.h"
 #include "core/AsarReader.h"
+#include "core/DependencyChecker.h"
 #include "core/DesktopIntegration.h"
 #include "core/Paths.h"
 #include "core/ReleaseFetcher.h"
@@ -16,7 +17,9 @@
 #include <QJsonObject>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
+#include <QProcess>
 #include <QRegularExpression>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <QtEndian>
@@ -213,6 +216,7 @@ private slots:
     void testCleanAppAndSelfAssetRegex();
     void testTeamsForLinuxAndRecreateIntegration();
     void testReleaseFetcherSkipsUnreleasedTagsAndVerifiesAssets();
+    void testDependencyChecker();
 };
 
 void TestCore::testVersionPreReleaseAndCompare() {
@@ -871,6 +875,227 @@ void TestCore::testReleaseFetcherSkipsUnreleasedTagsAndVerifiesAssets() {
         QVERIFY(!res.stable.has_value());
         QVERIFY(!res.preRelease.has_value());
         QVERIFY(!res.error.isEmpty());
+    }
+}
+
+void TestCore::testDependencyChecker() {
+    // 1. Pure parser tests: healthy glibc output
+    {
+        const QString okOut = QStringLiteral(
+            "\tlinux-vdso.so.1 (0x00007fff12340000)\n"
+            "\tlibQt6Widgets.so.6 => /usr/lib64/libQt6Widgets.so.6 (0x00007f0000000000)\n"
+            "\tlibc.so.6 => /usr/lib64/libc.so.6 (0x00007f0000100000)\n"
+            "\t/lib64/ld-linux-x86-64.so.2 (0x00007f0000200000)\n");
+        const auto res = DependencyChecker::parseLddOutput(okOut, QString());
+        QVERIFY(res.checked);
+        QVERIFY(!res.hasIssues());
+    }
+
+    // 2. Pure parser tests: glibc missing libs + bundled suppression + allowlist + deduplication
+    {
+        const QString out = QStringLiteral(
+            "\tlibnss3.so => not found\n"
+            "\tlibffmpeg.so => not found\n"
+            "\tliboptional.so.1 => not found\n"
+            "\tlibasound.so.2 => not found\n"
+            "\tlibnss3.so => not found\n"
+            "\tlibc.so.6 => /usr/lib64/libc.so.6 (0x00007f0000100000)\n");
+        const auto res = DependencyChecker::parseLddOutput(
+            out,
+            QString(),
+            {QStringLiteral("libffmpeg.so")},
+            {QStringLiteral("liboptional.so.1")});
+        QVERIFY(res.checked);
+        QVERIFY(res.hasIssues());
+        QCOMPARE(res.missingLibraries, QStringList({QStringLiteral("libnss3.so"), QStringLiteral("libasound.so.2")}));
+        QVERIFY(res.missingSymbolVersions.isEmpty());
+    }
+
+    // 3. Pure parser tests: glibc/libstdc++ symbol version mismatches + musl + early loader errors
+    {
+        const QString stdoutText = QStringLiteral(
+            "./frog-tarball: /usr/lib64/libc.so.6: version `GLIBC_2.40' not found (required by ./frog-tarball)\n"
+            "\tlibc.so.6 => /usr/lib64/libc.so.6 (0x00007f0000100000)\n");
+        const QString stderrText = QStringLiteral(
+            "./frog-tarball: /usr/lib64/libstdc++.so.6: version 'GLIBCXX_3.4.33' not found (required by ./frog-tarball)\n"
+            "Error loading shared library libmusl_dep.so.1: No such file or directory (needed by ./app)\n"
+            "./app: error while loading shared libraries: libearly.so.2: cannot open shared object file\n");
+        const auto res = DependencyChecker::parseLddOutput(stdoutText, stderrText);
+        QVERIFY(res.hasIssues());
+        QCOMPARE(res.missingLibraries, QStringList({QStringLiteral("libmusl_dep.so.1"), QStringLiteral("libearly.so.2")}));
+        QCOMPARE(res.missingSymbolVersions,
+                 QStringList({QStringLiteral("libc.so.6 (GLIBC_2.40)"),
+                              QStringLiteral("libstdc++.so.6 (GLIBCXX_3.4.33)")}));
+    }
+
+    // 4. Non-ELF script & bundled library collection depth check
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const QString scriptPath = tmp.filePath(QStringLiteral("launcher.sh"));
+    writeTextFile(scriptPath, "#!/bin/sh\necho hi\n");
+    QVERIFY(!DependencyChecker::isElfFile(scriptPath));
+    QVERIFY(!DependencyChecker::isElfFile(tmp.filePath(QStringLiteral("does-not-exist"))));
+    {
+        const auto res = DependencyChecker::checkBinary(scriptPath);
+        QVERIFY(!res.checked);
+        QVERIFY(res.skippedNotElf);
+        QVERIFY(!res.hasIssues());
+    }
+
+    const QString bundleDir = tmp.filePath(QStringLiteral("bundled_app"));
+    writeTextFile(QDir(bundleDir).filePath(QStringLiteral("libroot.so")), "x");
+    writeTextFile(QDir(bundleDir).filePath(QStringLiteral("lib/libsub.so.1")), "x");
+    writeTextFile(QDir(bundleDir).filePath(QStringLiteral("usr/lib/libdepth2.so.2")), "x");
+    writeTextFile(QDir(bundleDir).filePath(QStringLiteral("a/b/c/libtoo_deep.so")), "x");
+    writeTextFile(QDir(bundleDir).filePath(QStringLiteral("readme.txt")), "x");
+    const QStringList bundled = DependencyChecker::collectBundledLibraryNames(bundleDir);
+    QVERIFY(bundled.contains(QStringLiteral("libroot.so")));
+    QVERIFY(bundled.contains(QStringLiteral("libsub.so.1")));
+    QVERIFY(bundled.contains(QStringLiteral("libdepth2.so.2")));
+    QVERIFY(!bundled.contains(QStringLiteral("libtoo_deep.so")));
+    QVERIFY(!bundled.contains(QStringLiteral("readme.txt")));
+
+    // 5. Real healthy ELF check (test_core executable itself)
+    const QString selfTestBin = QCoreApplication::applicationFilePath();
+    QVERIFY(DependencyChecker::isElfFile(selfTestBin));
+    {
+        const auto res = DependencyChecker::checkBinary(selfTestBin);
+        if (res.lddAvailable) {
+            QVERIFY(res.checked);
+            QVERIFY(!res.skippedNotElf);
+            QVERIFY2(!res.hasIssues(), qPrintable(res.summaryText()));
+        }
+    }
+
+    // 6. Real compiled broken ELF tests (missing library, bundled suppression, symbol version mismatch,
+    //    and async AppManager::checkDependencies integration)
+    const QString gccExe = QStandardPaths::findExecutable(QStringLiteral("gcc"));
+    const QString lddExe = QStandardPaths::findExecutable(QStringLiteral("ldd"));
+    if (!gccExe.isEmpty() && !lddExe.isEmpty()) {
+        auto runGcc = [&](const QStringList& args) -> bool {
+            QProcess p;
+            p.start(gccExe, args);
+            return p.waitForFinished(10000) && p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
+        };
+
+        // 6a. Real ELF linking against a missing shared library
+        const QString buildDir = tmp.filePath(QStringLiteral("elf_build"));
+        QDir().mkpath(buildDir);
+        writeTextFile(QDir(buildDir).filePath(QStringLiteral("dummy.c")), "void frog_dummy(void) {}\n");
+        writeTextFile(QDir(buildDir).filePath(QStringLiteral("main.c")),
+                      "void frog_dummy(void); int main(void) { frog_dummy(); return 0; }\n");
+
+        const QString fakeLibPath = QDir(buildDir).filePath(QStringLiteral("libfrog_missing_test.so.1"));
+        const QString brokenBin = QDir(buildDir).filePath(QStringLiteral("broken_bin"));
+        QVERIFY(runGcc({QStringLiteral("-shared"), QStringLiteral("-fPIC"),
+                        QStringLiteral("-Wl,-soname,libfrog_missing_test.so.1"),
+                        QDir(buildDir).filePath(QStringLiteral("dummy.c")),
+                        QStringLiteral("-o"), fakeLibPath}));
+        QVERIFY(runGcc({QDir(buildDir).filePath(QStringLiteral("main.c")),
+                        QStringLiteral("-L") + buildDir,
+                        QStringLiteral("-l:libfrog_missing_test.so.1"),
+                        QStringLiteral("-o"), brokenBin}));
+        QVERIFY(QFile::remove(fakeLibPath));
+
+        const auto missingRes = DependencyChecker::checkBinary(brokenBin, buildDir);
+        QVERIFY(missingRes.checked);
+        QVERIFY(missingRes.hasIssues());
+        QCOMPARE(missingRes.missingLibraries, QStringList({QStringLiteral("libfrog_missing_test.so.1")}));
+
+        // Allowlist suppresses the missing library
+        const auto ignoredRes = DependencyChecker::checkBinary(
+            brokenBin, buildDir, {QStringLiteral("libfrog_missing_test.so.1")});
+        QVERIFY(ignoredRes.checked);
+        QVERIFY(!ignoredRes.hasIssues());
+
+        // Bundled .so inside installDir/lib suppresses false positives
+        const QString bundledLibPath = QDir(buildDir).filePath(QStringLiteral("lib/libfrog_missing_test.so.1"));
+        writeTextFile(bundledLibPath, "stub");
+        const auto bundledRes = DependencyChecker::checkBinary(brokenBin, buildDir);
+        QVERIFY(bundledRes.checked);
+        QVERIFY(!bundledRes.hasIssues());
+        QVERIFY(QFile::remove(bundledLibPath));
+
+        // 6b. Real ELF with a missing symbol version (analogous to GLIBC_2.40 not found)
+        const QString verDir = tmp.filePath(QStringLiteral("elf_ver"));
+        QDir().mkpath(verDir);
+        writeTextFile(QDir(verDir).filePath(QStringLiteral("v2.map")),
+                      "FROG_2.0 { global: sym_v2; local: *; };\n");
+        writeTextFile(QDir(verDir).filePath(QStringLiteral("v1.map")),
+                      "FROG_1.0 { global: sym_v1; local: *; };\n");
+        writeTextFile(QDir(verDir).filePath(QStringLiteral("lib_v2.c")),
+                      "void sym_v1(void) {}\nvoid sym_v2(void) {}\n");
+        writeTextFile(QDir(verDir).filePath(QStringLiteral("lib_v1.c")),
+                      "void sym_v1(void) {}\n");
+        writeTextFile(QDir(verDir).filePath(QStringLiteral("app.c")),
+                      "void sym_v2(void); int main(void) { sym_v2(); return 0; }\n");
+
+        const QString verLibPath = QDir(verDir).filePath(QStringLiteral("libfrog_ver_test.so.1"));
+        const QString verBin = QDir(verDir).filePath(QStringLiteral("ver_app"));
+        QVERIFY(runGcc({QStringLiteral("-shared"), QStringLiteral("-fPIC"),
+                        QStringLiteral("-Wl,--version-script=") + QDir(verDir).filePath(QStringLiteral("v2.map")),
+                        QStringLiteral("-Wl,-soname,libfrog_ver_test.so.1"),
+                        QDir(verDir).filePath(QStringLiteral("lib_v2.c")),
+                        QStringLiteral("-o"), verLibPath}));
+        QVERIFY(runGcc({QDir(verDir).filePath(QStringLiteral("app.c")),
+                        QStringLiteral("-L") + verDir,
+                        QStringLiteral("-l:libfrog_ver_test.so.1"),
+                        QStringLiteral("-Wl,-rpath,$ORIGIN"),
+                        QStringLiteral("-o"), verBin}));
+        // Downgrade library so FROG_2.0 symbol version is missing
+        QVERIFY(runGcc({QStringLiteral("-shared"), QStringLiteral("-fPIC"),
+                        QStringLiteral("-Wl,--version-script=") + QDir(verDir).filePath(QStringLiteral("v1.map")),
+                        QStringLiteral("-Wl,-soname,libfrog_ver_test.so.1"),
+                        QDir(verDir).filePath(QStringLiteral("lib_v1.c")),
+                        QStringLiteral("-o"), verLibPath}));
+
+        const auto verRes = DependencyChecker::checkBinary(verBin);
+        QVERIFY(verRes.checked);
+        QVERIFY(verRes.hasIssues());
+        QVERIFY(verRes.missingSymbolVersions.contains(QStringLiteral("libfrog_ver_test.so.1 (FROG_2.0)")));
+
+        // 6c. End-to-end async AppManager::checkDependencies() + Proton skip + uninstall clear
+        const Paths sandboxPaths = Paths::fromRoot(tmp.filePath(QStringLiteral("sandbox")));
+        const QString ferdiumDir = sandboxPaths.appInstallDir(QStringLiteral("Ferdium"));
+        QDir().mkpath(ferdiumDir);
+        QVERIFY(QFile::copy(brokenBin, QDir(ferdiumDir).filePath(QStringLiteral("ferdium"))));
+        QVERIFY(writeSyntheticAsar(
+            QDir(ferdiumDir).filePath(QStringLiteral("resources/app.asar")),
+            R"({"name":"ferdium","version":"7.2.3"})"));
+
+        const QString cachyDir = sandboxPaths.compatToolInstallDir(
+            QStringLiteral("Proton-CachyOS-Latest-x86_64_v3"));
+        writeTextFile(QDir(cachyDir).filePath(QStringLiteral("proton")), "#!/usr/bin/env python3\n");
+        writeTextFile(QDir(cachyDir).filePath(QStringLiteral("version")), "1797450000 cachyos-11.0-20261204-slr\n");
+
+        AppManager mgr(sandboxPaths);
+        const AppState* ferd = mgr.stateFor(QStringLiteral("ferdium"));
+        const AppState* cachy = mgr.stateFor(QStringLiteral("proton-cachyos"));
+        QVERIFY(ferd && ferd->installed && ferd->canCheckDependencies());
+        QVERIFY(cachy && cachy->installed && !cachy->canCheckDependencies());
+
+        QEventLoop loop;
+        QObject::connect(&mgr, &AppManager::appStateChanged, &loop, [&](const QString& id) {
+            if (id == QStringLiteral("ferdium")) {
+                if (const AppState* s = mgr.stateFor(id); s && !s->depChecking && s->depCheck.checked) {
+                    loop.quit();
+                }
+            }
+        });
+        QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+        mgr.checkDependencies(QStringLiteral("ferdium"), true);
+        loop.exec();
+
+        ferd = mgr.stateFor(QStringLiteral("ferdium"));
+        QVERIFY(ferd->depCheck.checked);
+        QVERIFY(ferd->depCheck.hasIssues());
+        QCOMPARE(ferd->depCheck.missingLibraries, QStringList({QStringLiteral("libfrog_missing_test.so.1")}));
+
+        // Uninstalling must clear dependency warning state
+        mgr.uninstallApp(QStringLiteral("ferdium"));
+        ferd = mgr.stateFor(QStringLiteral("ferdium"));
+        QVERIFY(!ferd->installed);
+        QVERIFY(!ferd->depCheck.hasIssues());
     }
 }
 

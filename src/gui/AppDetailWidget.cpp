@@ -150,6 +150,10 @@ AppDetailWidget::AppDetailWidget(const AppManager* manager, QWidget* parent)
         QIcon::fromTheme(QStringLiteral("tools-wizard")),
         QStringLiteral("Recreate Desktop Integration"),
         this, [this]() { emit recreateIntegrationRequested(m_currentAppId); });
+    m_checkDepsAct = m_manageMenu->addAction(
+        QIcon::fromTheme(QStringLiteral("dialog-information")),
+        QStringLiteral("Check Dependencies"),
+        this, [this]() { emit checkDependenciesRequested(m_currentAppId); });
     m_openFolderAct = m_manageMenu->addAction(
         QIcon::fromTheme(QStringLiteral("folder-open")),
         QStringLiteral("Open Install Folder"),
@@ -220,6 +224,23 @@ AppDetailWidget::AppDetailWidget(const AppManager* manager, QWidget* parent)
     m_errorBanner->setVisible(false);
     rootLayout->addWidget(m_errorBanner);
 
+    // --- Inline Dependency Warning Notice (advisory, non-blocking) ---
+    m_depWarningBanner = new QFrame(this);
+    m_depWarningBanner->setFrameShape(QFrame::StyledPanel);
+    m_depWarningBanner->setStyleSheet(QStringLiteral(
+        "QFrame { background-color: #4a3514; border: 1px solid #d9822b; border-radius: 4px; } "
+        "QLabel { color: #ffebc7; }"));
+    auto* warnLayout = new QHBoxLayout(m_depWarningBanner);
+    warnLayout->setContentsMargins(10, 6, 10, 6);
+    m_depWarningLabel = new QLabel(m_depWarningBanner);
+    m_depWarningLabel->setWordWrap(true);
+    m_depWarningLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
+    m_depWarningLabel->setMinimumWidth(0);
+    m_depWarningLabel->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    warnLayout->addWidget(m_depWarningLabel);
+    m_depWarningBanner->setVisible(false);
+    rootLayout->addWidget(m_depWarningBanner);
+
     // --- Group 1: Releases & Version ---
     auto* releasesGroup = new QGroupBox(QStringLiteral("Releases"), this);
     m_releasesForm = new QFormLayout(releasesGroup);
@@ -255,6 +276,8 @@ AppDetailWidget::AppDetailWidget(const AppManager* manager, QWidget* parent)
     m_desktopEntryValue = makeSelectableLabel(installGroup);
     m_iconKey = new QLabel(QStringLiteral("Desktop Icon:"), installGroup);
     m_iconValue = makeSelectableLabel(installGroup);
+    m_depsKey = new QLabel(QStringLiteral("Shared Libraries:"), installGroup);
+    m_depsValue = makeSelectableLabel(installGroup);
     m_compatNoteKey = new QLabel(QStringLiteral("Steam Tool Name:"), installGroup);
     m_compatNoteValue = makeSelectableLabel(installGroup);
     m_repoValue = new QLabel(installGroup);
@@ -269,6 +292,7 @@ AppDetailWidget::AppDetailWidget(const AppManager* manager, QWidget* parent)
     m_installForm->addRow(QStringLiteral("Install Path:"), m_locationValue);
     m_installForm->addRow(m_desktopEntryKey, m_desktopEntryValue);
     m_installForm->addRow(m_iconKey, m_iconValue);
+    m_installForm->addRow(m_depsKey, m_depsValue);
     m_installForm->addRow(m_compatNoteKey, m_compatNoteValue);
     m_installForm->addRow(QStringLiteral("Repository:"), m_repoValue);
     rootLayout->addWidget(installGroup);
@@ -419,6 +443,8 @@ void AppDetailWidget::setAppState(const AppState& st) {
     // Manage dropdown menu
     m_recreateIntegrationAct->setVisible(st.spec.kind == AppKind::DesktopApp);
     m_recreateIntegrationAct->setEnabled(st.canRecreateIntegration());
+    m_checkDepsAct->setVisible(st.spec.kind == AppKind::DesktopApp && st.spec.checkSharedLibs);
+    m_checkDepsAct->setEnabled(st.canCheckDependencies());
     m_openFolderAct->setEnabled(st.installed && !st.installPath.isEmpty());
     m_checkAppAct->setEnabled(!st.checking && !st.busy);
     m_uninstallAct->setEnabled(st.canUninstall());
@@ -437,6 +463,19 @@ void AppDetailWidget::setAppState(const AppState& st) {
     }
     m_errorBanner->setVisible(!errMsg.isEmpty());
     m_errorLabel->setText(errMsg);
+
+    // Advisory dependency warning banner (shown only when ldd detects missing libs / symbol versions)
+    const bool showDepWarn = !st.busy && st.installed &&
+                             st.spec.kind == AppKind::DesktopApp && st.spec.checkSharedLibs &&
+                             st.depCheck.checked && st.depCheck.hasIssues();
+    m_depWarningBanner->setVisible(showDepWarn);
+    if (showDepWarn) {
+        m_depWarningLabel->setText(
+            QStringLiteral("Missing system dependencies detected: %1. "
+                           "Install the required packages with your distribution's package manager "
+                           "(then use Manage → Check Dependencies to re-verify).")
+                .arg(st.depCheck.summaryText()));
+    }
 
     // Releases group
     if (!st.installed) {
@@ -475,7 +514,27 @@ void AppDetailWidget::setAppState(const AppState& st) {
 
         m_installForm->setRowVisible(m_desktopEntryValue, true);
         m_installForm->setRowVisible(m_iconValue, true);
+        const bool showDepsRow = st.installed && st.spec.checkSharedLibs;
+        m_installForm->setRowVisible(m_depsValue, showDepsRow);
         m_installForm->setRowVisible(m_compatNoteValue, false);
+
+        if (showDepsRow) {
+            if (st.depChecking) {
+                m_depsValue->setText(QStringLiteral("Checking..."));
+            } else if (!st.depCheck.error.isEmpty()) {
+                m_depsValue->setText(QStringLiteral("Check failed — %1").arg(st.depCheck.error));
+            } else if (!st.depCheck.lddAvailable) {
+                m_depsValue->setText(QStringLiteral("Unavailable (ldd not found)"));
+            } else if (st.depCheck.skippedNotElf) {
+                m_depsValue->setText(QStringLiteral("Not applicable (non-ELF launcher)"));
+            } else if (!st.depCheck.checked) {
+                m_depsValue->setText(QStringLiteral("Not checked yet"));
+            } else if (st.depCheck.hasIssues()) {
+                m_depsValue->setText(QStringLiteral("Missing: %1").arg(st.depCheck.summaryText()));
+            } else {
+                m_depsValue->setText(QStringLiteral("OK (no missing libraries detected)"));
+            }
+        }
 
         if (!st.installed) {
             m_desktopEntryValue->setText(
@@ -515,6 +574,7 @@ void AppDetailWidget::setAppState(const AppState& st) {
         m_locationValue->setText(st.installed ? loc : QStringLiteral("%1 (not installed yet)").arg(loc));
         m_installForm->setRowVisible(m_desktopEntryValue, false);
         m_installForm->setRowVisible(m_iconValue, false);
+        m_installForm->setRowVisible(m_depsValue, false);
         m_installForm->setRowVisible(m_compatNoteValue, true);
         m_compatNoteValue->setText(st.spec.compatToolDisplayName);
     }

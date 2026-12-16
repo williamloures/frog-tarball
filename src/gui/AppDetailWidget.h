@@ -32,6 +32,7 @@ signals:
     void moveToPreReleaseRequested(const QString& appId);
     void moveToStableRequested(const QString& appId);
     void recreateIntegrationRequested(const QString& appId);
+    void checkDependenciesRequested(const QString& appId);
     void openInstallFolderRequested(const QString& appId);
     void checkAppRequested(const QString& appId);
     void uninstallRequested(const QString& appId);
@@ -64,6 +65,7 @@ private:
     QToolButton* m_manageBtn = nullptr;
     QMenu* m_manageMenu = nullptr;
     QAction* m_recreateIntegrationAct = nullptr;
+    QAction* m_checkDepsAct = nullptr;
     QAction* m_openFolderAct = nullptr;
     QAction* m_checkAppAct = nullptr;
     QAction* m_uninstallAct = nullptr;
@@ -75,9 +77,11 @@ private:
     QLabel* m_progressLabel = nullptr;
     QPushButton* m_cancelBtn = nullptr;
 
-    // Inline error notice
+    // Inline error & advisory dependency warning notices
     QFrame* m_errorBanner = nullptr;
     QLabel* m_errorLabel = nullptr;
+    QFrame* m_depWarningBanner = nullptr;
+    QLabel* m_depWarningLabel = nullptr;
 
     // Releases group
     QFormLayout* m_releasesForm = nullptr;
@@ -94,6 +98,8 @@ private:
     QLabel* m_desktopEntryValue = nullptr;
     QLabel* m_iconKey = nullptr;
     QLabel* m_iconValue = nullptr;
+    QLabel* m_depsKey = nullptr;
+    QLabel* m_depsValue = nullptr;
     QLabel* m_compatNoteKey = nullptr;
     QLabel* m_compatNoteValue = nullptr;
     QLabel* m_repoValue = nullptr;

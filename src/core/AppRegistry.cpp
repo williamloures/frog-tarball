@@ -7,7 +7,7 @@ const QVector<AppSpec>& AppRegistry::allApps() {
         AppSpec{
             .id = QStringLiteral("frog-tarball"),
             .displayName = QStringLiteral("Frog Tarball"),
-            .summary = QStringLiteral("This application — manage tarball desktop apps and Steam Proton builds"),
+            .summary = QStringLiteral("You're looking at it — keeps your GitHub tarball apps and Steam Proton builds tidy and up to date"),
             .githubRepo = QStringLiteral("williamloures/frog-tarball"),
             .kind = AppKind::DesktopApp,
             .isSelfApp = true,
@@ -24,7 +24,7 @@ const QVector<AppSpec>& AppRegistry::allApps() {
             .desktop = DesktopSpec{
                 .desktopFileName = QStringLiteral("frog-tarball.desktop"),
                 .name = QStringLiteral("Frog Tarball"),
-                .comment = QStringLiteral("Manage GitHub tarball desktop apps and Steam Proton builds"),
+                .comment = QStringLiteral("Install and update GitHub tarball apps and Steam Proton builds"),
                 .execArgs = QString(),
                 .iconName = QStringLiteral("frog-tarball"),
                 .iconUrl = QStringLiteral(
@@ -100,7 +100,7 @@ const QVector<AppSpec>& AppRegistry::allApps() {
             .desktop = DesktopSpec{
                 .desktopFileName = QStringLiteral("com.heroicgameslauncher.hgl.desktop"),
                 .name = QStringLiteral("Heroic Games Launcher"),
-                .comment = QStringLiteral("An Open Source Launcher for GOG, Epic Games and Amazon Games"),
+                .comment = QStringLiteral("Open-source launcher for GOG, Epic Games, and Amazon Games"),
                 .execArgs = QStringLiteral("%u"),
                 .iconName = QStringLiteral("com.heroicgameslauncher.hgl"),
                 .iconUrl = QStringLiteral(
@@ -143,7 +143,7 @@ const QVector<AppSpec>& AppRegistry::allApps() {
             .desktop = DesktopSpec{
                 .desktopFileName = QStringLiteral("teams-for-linux.desktop"),
                 .name = QStringLiteral("Teams for Linux"),
-                .comment = QStringLiteral("Unofficial client for Microsoft Teams for Linux"),
+                .comment = QStringLiteral("Unofficial Microsoft Teams client for Linux"),
                 .execArgs = QStringLiteral("%U"),
                 .iconName = QStringLiteral("teams-for-linux"),
                 .iconUrl = QStringLiteral(
@@ -163,7 +163,7 @@ const QVector<AppSpec>& AppRegistry::allApps() {
         AppSpec{
             .id = QStringLiteral("proton-ge"),
             .displayName = QStringLiteral("Proton-GE"),
-            .summary = QStringLiteral("GloriousEggroll custom Steam Proton (compatibilitytools.d, x86_64)"),
+            .summary = QStringLiteral("GloriousEggroll's custom Steam Proton build (x86_64)"),
             .githubRepo = QStringLiteral("GloriousEggroll/proton-ge-custom"),
             .kind = AppKind::SteamCompatTool,
             .isSelfApp = false,
@@ -196,7 +196,7 @@ const QVector<AppSpec>& AppRegistry::allApps() {
         AppSpec{
             .id = QStringLiteral("proton-cachyos"),
             .displayName = QStringLiteral("Proton-CachyOS (x86_64-v3)"),
-            .summary = QStringLiteral("CachyOS Steam Linux Runtime Proton optimized for x86_64-v3"),
+            .summary = QStringLiteral("CachyOS Steam Linux Runtime Proton build"),
             .githubRepo = QStringLiteral("CachyOS/proton-cachyos"),
             .kind = AppKind::SteamCompatTool,
             .isSelfApp = false,

@@ -3,6 +3,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QProcess>
 #include <QSaveFile>
 #include <QStandardPaths>
@@ -14,6 +15,58 @@ namespace {
 bool hasPngMagic(const QByteArray& bytes) {
     static const QByteArray kPngSig("\x89PNG\r\n\x1a\n", 8);
     return bytes.size() >= kPngSig.size() && bytes.startsWith(kPngSig);
+}
+
+QHash<QString, QString> parseDesktopEntrySection(const QString& content) {
+    QHash<QString, QString> map;
+    bool inMainSection = false;
+    const QStringList lines = content.split(QLatin1Char('\n'));
+    for (const QString& rawLine : lines) {
+        const QString line = rawLine.trimmed();
+        if (line.isEmpty() || line.startsWith(QLatin1Char('#'))) {
+            continue;
+        }
+        if (line.startsWith(QLatin1Char('[')) && line.endsWith(QLatin1Char(']'))) {
+            if (inMainSection) {
+                break;
+            }
+            inMainSection = (line == QStringLiteral("[Desktop Entry]"));
+            continue;
+        }
+        if (!inMainSection) {
+            continue;
+        }
+        const int eq = line.indexOf(QLatin1Char('='));
+        if (eq > 0) {
+            map.insert(line.left(eq).trimmed(), line.mid(eq + 1).trimmed());
+        }
+    }
+    return map;
+}
+
+bool desktopMetadataDiffers(const QString& actualContent, const QString& expectedContent) {
+    const QHash<QString, QString> actual = parseDesktopEntrySection(actualContent);
+    const QHash<QString, QString> expected = parseDesktopEntrySection(expectedContent);
+
+    // Compare managed metadata keys while deliberately ignoring Exec= so user-added
+    // Wayland/env wrapper flags are preserved without false outdated warnings.
+    static const QStringList managedKeys = {
+        QStringLiteral("Name"),
+        QStringLiteral("Comment"),
+        QStringLiteral("Terminal"),
+        QStringLiteral("Type"),
+        QStringLiteral("Icon"),
+        QStringLiteral("StartupWMClass"),
+        QStringLiteral("MimeType"),
+        QStringLiteral("Categories"),
+        QStringLiteral("SingleMainWindow"),
+    };
+    for (const QString& key : managedKeys) {
+        if (actual.value(key) != expected.value(key)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -56,10 +109,26 @@ IntegrationStatus DesktopIntegration::checkStatus(const AppSpec& app, const Path
             const QStringList lines = content.split(QLatin1Char('\n'));
             for (const QString& rawLine : lines) {
                 const QString line = rawLine.trimmed();
+                if (!line.startsWith(QStringLiteral("Exec="))) {
+                    continue;
+                }
                 if (line == expectedPrefix || line.startsWith(expectedPrefix + QLatin1Char(' '))) {
                     st.desktopEntryValid = true;
                     break;
                 }
+                // Also recognize user-customized env wrappers like: Exec=env VAR=1 /path/to/bin %U
+                const QString cmd = line.mid(5).trimmed();
+                if (cmd.startsWith(QStringLiteral("env ")) &&
+                    (cmd.contains(QLatin1Char(' ') + execPath + QLatin1Char(' ')) ||
+                     cmd.endsWith(QLatin1Char(' ') + execPath) ||
+                     cmd.contains(QLatin1Char('"') + execPath + QLatin1Char('"')))) {
+                    st.desktopEntryValid = true;
+                    break;
+                }
+            }
+            if (st.desktopEntryValid) {
+                st.desktopEntryOutdated =
+                    desktopMetadataDiffers(content, renderDesktopEntry(app, paths));
             }
         }
     }
@@ -71,12 +140,22 @@ IntegrationStatus DesktopIntegration::checkStatus(const AppSpec& app, const Path
         if (QFile::exists(expected)) {
             st.iconExists = true;
             st.iconFilePath = expected;
+            // For embedded icons (e.g. Frog Tarball's bundled SVG), detect updated artwork
+            if (!app.desktop.embeddedIconPath.isEmpty()) {
+                QFile installedIcon(expected);
+                QFile embeddedIcon(app.desktop.embeddedIconPath);
+                if (installedIcon.open(QIODevice::ReadOnly) && embeddedIcon.open(QIODevice::ReadOnly)) {
+                    st.iconOutdated = (installedIcon.readAll() != embeddedIcon.readAll());
+                }
+            }
         } else if (QFile::exists(svgPath)) {
             st.iconExists = true;
             st.iconFilePath = svgPath;
+            st.iconOutdated = (expected != svgPath);
         } else if (QFile::exists(pngPath)) {
             st.iconExists = true;
             st.iconFilePath = pngPath;
+            st.iconOutdated = (expected != pngPath);
         } else {
             st.iconExists = false;
             st.iconFilePath = expected;

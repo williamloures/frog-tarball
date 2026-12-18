@@ -9,15 +9,25 @@
 namespace tu {
 
 struct IntegrationStatus {
-    bool applicable = false;        // True for DesktopApp with a desktop entry
+    bool applicable = false;          // True for DesktopApp with a desktop entry
     bool desktopEntryExists = false;
-    bool desktopEntryValid = false; // Exec= points to current installPath/binaryRelPath
+    bool desktopEntryValid = false;   // Exec= points to current installPath/binaryRelPath
+    bool desktopEntryOutdated = false;// Managed metadata (Comment, Categories, etc.) differs from current template
     bool iconExists = false;
+    bool iconOutdated = false;        // Wrong icon format (.svg vs .png) or outdated embedded SVG
     QString desktopFilePath;
     QString iconFilePath;
 
     bool isComplete() const {
         return !applicable || (desktopEntryExists && desktopEntryValid && iconExists);
+    }
+
+    bool isOutdated() const {
+        return applicable && isComplete() && (desktopEntryOutdated || iconOutdated);
+    }
+
+    bool needsAttention() const {
+        return applicable && (!isComplete() || desktopEntryOutdated || iconOutdated);
     }
 };
 

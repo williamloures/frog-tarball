@@ -28,6 +28,14 @@ enum class TargetChannel {
     PreRelease
 };
 
+enum class SelfIntegrationState {
+    Integrated,
+    NotInstalled,
+    RunningOtherCopy,
+    LauncherMissing,
+    LauncherOutdated,
+};
+
 struct AppState {
     AppSpec spec;
 
@@ -36,6 +44,12 @@ struct AppState {
     QString installedVersion;
     bool installedIsPreRelease = false;
     QString installedTag;
+    QString installedAsset;
+    QString installedSha256;
+    QString installedAtIso;
+    QString protonRawVersion;
+    bool compatVdfValid = true;
+    QString checkedElfRelPath;
     QString installPath;
     bool hasCleanableFiles = false;
     IntegrationStatus integration;
@@ -64,8 +78,11 @@ struct AppState {
     bool canMoveToStable() const;
     bool canUninstall() const;
     bool canClean() const;
+    bool hasDistinctCleanAction() const;
     bool canRecreateIntegration() const;
+    bool canRepairCompatVdf() const;
     bool canCheckDependencies() const;
+    bool canLaunch() const;
     bool preReleaseIsAheadOfStable() const;
     bool stableIsAheadOfInstalled() const;
     QString statusSummary() const;
@@ -103,8 +120,15 @@ public:
     // Updates an already installed app along its current channel.
     void updateApp(const QString& appId);
 
-    // Cancels an ongoing download/extraction for the given app.
+    // Cancels an ongoing download/extraction for the given app (or all active operations).
     void cancelOperation(const QString& appId);
+    void cancelAllOperations();
+
+    // Clears a displayed operation error on appId.
+    void clearLastError(const QString& appId);
+
+    // Removes stale .<id>.download.<pid> / .<id>.staging.<pid> directories from dead PIDs.
+    void pruneOrphanedStagingDirs();
 
     // Removes installed app/compat-tool directory (and desktop integration for DesktopApps),
     // leaving user config/cache/state data intact.
@@ -123,8 +147,12 @@ public:
     // Recreates desktop integration for all currently installed DesktopApps.
     void recreateAllIntegrations();
 
+    // Re-patches compatibilitytool.vdf for an installed SteamCompatTool if missing or drifted.
+    void repairCompatToolVdf(const QString& appId);
+
     // First-run self-integration helpers (checks if running binary is in <appsDir>/FrogTarball
     // and whether .desktop + icon are installed and pointing to the right path).
+    SelfIntegrationState selfIntegrationState(QString* reasonOut = nullptr) const;
     bool needsSelfIntegration(QString* reasonOut = nullptr) const;
     bool installSelfFromRunningBinary(QString* installedBinPathOut = nullptr,
                                       QString* errorOut = nullptr);
@@ -138,6 +166,11 @@ public:
     // Reads the version token from a Steam Proton 'version' file ("<timestamp> <version>").
     static std::optional<QString> readProtonVersionFile(const QString& compatDir);
 
+    // Verifies whether compatibilitytool.vdf inside compatDir has the expected key & display_name.
+    static bool checkCompatToolVdf(const QString& compatDir,
+                                   const QString& internalName,
+                                   const QString& displayName);
+
     // Patches compatibilitytool.vdf inside compatDir to use a stable internal key and display_name
     // so Steam games bound to this compatibility tool automatically use newer versions on update.
     static bool patchCompatToolVdf(const QString& compatDir,
@@ -145,11 +178,16 @@ public:
                                    const QString& displayName,
                                    QString* errorOut = nullptr);
 
+    // Checks /proc/cpuinfo for x86_64-v3 ISA flags (avx2, bmi1, bmi2, fma, movbe, f16c, sse4_2).
+    static bool hostSupportsX86_64V3();
+
 signals:
     void appStateChanged(const QString& appId);
+    void operationProgressChanged(const QString& appId, int progressPercent, const QString& status);
     void iconCached(const QString& appId);
     void allChecksFinished();
     void operationFinished(const QString& appId, bool success, const QString& message);
+    void manualDepCheckFinished(const QString& appId, bool ok, const QString& summary);
     void selfUpdateCompleted(const QString& newBinaryPath, const QString& newVersion);
     void logMessage(const QString& appId, const QString& message);
 
@@ -158,6 +196,7 @@ private:
         QPointer<QNetworkReply> reply;
         std::shared_ptr<std::atomic<bool>> cancelFlag = std::make_shared<std::atomic<bool>>(false);
         QFuture<ExtractResult> extractFuture;
+        QFuture<DependencyCheckResult> preflightDepFuture;
         QString tempDownloadDir;
         QString tempStagingDir;
     };
@@ -186,6 +225,11 @@ private:
                          TargetChannel channel,
                          const ReleaseAsset& asset,
                          const QString& stagingDir);
+    void completeFinalizeInstall(const QString& appId,
+                                 const ReleaseInfo& release,
+                                 TargetChannel channel,
+                                 const ReleaseAsset& asset,
+                                 const QString& stagingDir);
 
     Paths m_paths;
     QNetworkAccessManager m_nam;

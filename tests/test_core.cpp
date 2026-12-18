@@ -217,6 +217,7 @@ private slots:
     void testTeamsForLinuxAndRecreateIntegration();
     void testReleaseFetcherSkipsUnreleasedTagsAndVerifiesAssets();
     void testDependencyChecker();
+    void testCompatVdfCheckEnvExecAndOrphanPruning();
 };
 
 void TestCore::testVersionPreReleaseAndCompare() {
@@ -1097,6 +1098,79 @@ void TestCore::testDependencyChecker() {
         QVERIFY(!ferd->installed);
         QVERIFY(!ferd->depCheck.hasIssues());
     }
+}
+
+void TestCore::testCompatVdfCheckEnvExecAndOrphanPruning() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    const Paths paths = Paths::fromRoot(tmp.path());
+
+    // 1. DesktopIntegration::checkStatus accepts custom `env VAR=1 <execPath>` wrappers
+    //    without marking up-to-date metadata as outdated, and flags outdated Comment= / icon formats.
+    const auto ferdium = AppRegistry::findById(QStringLiteral("ferdium"));
+    QVERIFY(ferdium.has_value());
+    const QString execPath = QDir(paths.appInstallDir(ferdium->installFolder)).filePath(ferdium->binaryRelPath);
+    const QString desktopPath = paths.desktopFilePath(ferdium->desktop.desktopFileName);
+    QString envDesktop = DesktopIntegration::renderDesktopEntry(*ferdium, paths);
+    envDesktop.replace(QStringLiteral("Exec=") + execPath,
+                       QStringLiteral("Exec=env ELECTRON_OZONE_PLATFORM_HINT=auto ") + execPath);
+    writeTextFile(desktopPath, envDesktop.toUtf8());
+    QVERIFY(DesktopIntegration::installIcon(*ferdium, paths, "<svg/>"));
+    const IntegrationStatus envStatus = DesktopIntegration::checkStatus(*ferdium, paths);
+    QVERIFY(envStatus.desktopEntryExists);
+    QVERIFY(envStatus.desktopEntryValid);
+    QVERIFY(!envStatus.desktopEntryOutdated);
+    QVERIFY(!envStatus.isOutdated());
+
+    // Outdated Comment= in .desktop must be flagged as outdated (while still valid/complete)
+    QString oldCommentDesktop = DesktopIntegration::renderDesktopEntry(*ferdium, paths);
+    oldCommentDesktop.replace(ferdium->desktop.comment, QStringLiteral("Old legacy comment"));
+    writeTextFile(desktopPath, oldCommentDesktop.toUtf8());
+    const IntegrationStatus outdatedMeta = DesktopIntegration::checkStatus(*ferdium, paths);
+    QVERIFY(outdatedMeta.isComplete());
+    QVERIFY(outdatedMeta.desktopEntryOutdated);
+    QVERIFY(outdatedMeta.isOutdated());
+    QVERIFY(outdatedMeta.needsAttention());
+
+    // Outdated icon format (e.g. .svg when .png expected for Teams for Linux) must set iconOutdated
+    const auto teams = AppRegistry::findById(QStringLiteral("teams-for-linux"));
+    QVERIFY(teams.has_value());
+    QVERIFY(DesktopIntegration::installDesktopEntry(*teams, paths));
+    writeTextFile(paths.scalableIconPath(teams->desktop.iconName), "<svg/>");
+    const IntegrationStatus outdatedIcon = DesktopIntegration::checkStatus(*teams, paths);
+    QVERIFY(outdatedIcon.isComplete());
+    QVERIFY(outdatedIcon.iconExists);
+    QVERIFY(outdatedIcon.iconOutdated);
+    QVERIFY(outdatedIcon.isOutdated());
+
+    // 2. Steam Proton VDF integrity detection + repair + hidden redundant Clean action
+    const auto ge = AppRegistry::findById(QStringLiteral("proton-ge"));
+    QVERIFY(ge.has_value());
+    const QString geDir = paths.compatToolInstallDir(ge->installFolder);
+    writeTextFile(QDir(geDir).filePath(QStringLiteral("proton")), "#!/usr/bin/env python3\n");
+    writeTextFile(QDir(geDir).filePath(QStringLiteral("version")), "1797275376 GE-Proton11-19\n");
+    writeTextFile(QDir(geDir).filePath(QStringLiteral("compatibilitytool.vdf")), "broken vdf\n");
+
+    // Seed an orphaned staging dir from a dead PID (99999999)
+    const QString orphanDir = QDir(paths.appsDir).filePath(QStringLiteral(".ferdium.staging.99999999"));
+    writeTextFile(QDir(orphanDir).filePath(QStringLiteral("junk.txt")), "stale");
+    QVERIFY(QDir(orphanDir).exists());
+
+    AppManager mgr(paths);
+    // Orphan dir from dead PID should be pruned at startup
+    QVERIFY(!QDir(orphanDir).exists());
+
+    const AppState* geState = mgr.stateFor(QStringLiteral("proton-ge"));
+    QVERIFY(geState && geState->installed);
+    QVERIFY(!geState->compatVdfValid);
+    QVERIFY(geState->canRepairCompatVdf());
+    // Proton has empty CleanSpec -> no redundant "Remove App & Data..." distinct from Uninstall
+    QVERIFY(!geState->hasDistinctCleanAction());
+
+    mgr.repairCompatToolVdf(QStringLiteral("proton-ge"));
+    geState = mgr.stateFor(QStringLiteral("proton-ge"));
+    QVERIFY(geState->compatVdfValid);
+    QVERIFY(AppManager::checkCompatToolVdf(geDir, ge->compatToolName, ge->compatToolDisplayName));
 }
 
 QTEST_MAIN(TestCore)

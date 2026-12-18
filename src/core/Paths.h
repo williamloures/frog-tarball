@@ -21,7 +21,8 @@ struct Paths {
     // User paths with saved QSettings overrides applied (appsDir, compatToolsDir).
     static Paths fromUserSettings();
 
-    // Saves custom user directories into ~/.config/frog-tarball/settings.ini.
+    // Saves custom user directories into frog-tarball's settings.ini (honoring XDG_CONFIG_HOME).
+    static QString settingsFilePath();
     static void saveUserSettings(const QString& appsDir, const QString& compatToolsDir);
     static void resetUserSettings();
 

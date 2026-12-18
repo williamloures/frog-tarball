@@ -1,16 +1,35 @@
 #include "core/Paths.h"
 
 #include <QDir>
+#include <QFileInfo>
 #include <QSettings>
+#include <QStandardPaths>
 
 namespace tu {
 
 namespace {
 
+QString resolveXdgDir(QStandardPaths::StandardLocation loc, const QString& fallbackRelToHome) {
+    const QString path = QStandardPaths::writableLocation(loc);
+    if (!path.isEmpty() && QDir::isAbsolutePath(path)) {
+        return QDir::cleanPath(path);
+    }
+    return QDir(QDir::homePath()).filePath(fallbackRelToHome);
+}
+
+QString resolveXdgStateHome() {
+    // Qt 6.4-safe: QStandardPaths::StateLocation was added in Qt 6.7.
+    const QString env = qEnvironmentVariable("XDG_STATE_HOME").trimmed();
+    if (!env.isEmpty() && QDir::isAbsolutePath(env)) {
+        return QDir::cleanPath(env);
+    }
+    return QDir(QDir::homePath()).filePath(QStringLiteral(".local/state"));
+}
+
 QSettings openSettings() {
-    const QString cfgDir = QDir(QDir::homePath()).filePath(QStringLiteral(".config/frog-tarball"));
-    QDir().mkpath(cfgDir);
-    return QSettings(QDir(cfgDir).filePath(QStringLiteral("settings.ini")), QSettings::IniFormat);
+    const QString iniPath = Paths::settingsFilePath();
+    QDir().mkpath(QFileInfo(iniPath).absolutePath());
+    return QSettings(iniPath, QSettings::IniFormat);
 }
 
 QString expandTilde(const QString& path) {
@@ -26,16 +45,26 @@ QString expandTilde(const QString& path) {
 
 } // namespace
 
+QString Paths::settingsFilePath() {
+    const QString configBase =
+        resolveXdgDir(QStandardPaths::GenericConfigLocation, QStringLiteral(".config"));
+    return QDir(configBase).filePath(QStringLiteral("frog-tarball/settings.ini"));
+}
+
 Paths Paths::systemDefault() {
     const QString home = QDir::homePath();
+    const QString dataBase =
+        resolveXdgDir(QStandardPaths::GenericDataLocation, QStringLiteral(".local/share"));
     Paths p;
     p.appsDir = QDir(home).filePath(QStringLiteral("apps"));
-    p.desktopDir = QDir(home).filePath(QStringLiteral(".local/share/applications"));
-    p.iconsDir = QDir(home).filePath(QStringLiteral(".local/share/icons/hicolor"));
-    p.compatToolsDir = QDir(home).filePath(QStringLiteral(".local/share/Steam/compatibilitytools.d"));
-    p.configBaseDir = QDir(home).filePath(QStringLiteral(".config"));
-    p.cacheBaseDir = QDir(home).filePath(QStringLiteral(".cache"));
-    p.stateBaseDir = QDir(home).filePath(QStringLiteral(".local/state"));
+    p.desktopDir = QDir(dataBase).filePath(QStringLiteral("applications"));
+    p.iconsDir = QDir(dataBase).filePath(QStringLiteral("icons/hicolor"));
+    p.compatToolsDir = QDir(dataBase).filePath(QStringLiteral("Steam/compatibilitytools.d"));
+    p.configBaseDir =
+        resolveXdgDir(QStandardPaths::GenericConfigLocation, QStringLiteral(".config"));
+    p.cacheBaseDir =
+        resolveXdgDir(QStandardPaths::GenericCacheLocation, QStringLiteral(".cache"));
+    p.stateBaseDir = resolveXdgStateHome();
     p.isSandboxed = false;
     return p;
 }

@@ -1,63 +1,47 @@
 # Frog Tarball
 
-Native Qt 6 + `libarchive` desktop manager for GitHub tarball applications and Steam Proton builds on Linux.
+A small, native Linux GUI for anyone who would rather run clean upstream GitHub tarballs than Flatpaks, AppImages, or Snaps, and got tired of manually unpacking archives into `~/apps` and fixing `.desktop` files every week.
 
-## Managed Software
-- **Desktop Applications** (installed to your configurable apps folder, default `~/apps`, with `.desktop` entry and official SVG/PNG icon):
-  - **Frog Tarball** (`williamloures/frog-tarball`) — self-installing and self-updating
-  - **Ferdium** (`ferdium/ferdium-app`) — stable & nightly pre-releases
-  - **Heroic Games Launcher** (`Heroic-Games-Launcher/HeroicGamesLauncher`) — stable & beta pre-releases
-  - **Teams for Linux** (`IsmaelMartinez/teams-for-linux`) — unofficial Microsoft Teams desktop client
-- **Steam Compatibility Tools** (installed into rolling unversioned folders in `~/.local/share/Steam/compatibilitytools.d/` with stable `compatibilitytool.vdf` IDs so Steam games automatically move to newer versions on update):
-  - **Proton-GE** (`GloriousEggroll/proton-ge-custom`, `x86_64` — `GE-Proton-Latest` / **`GE-Proton (Latest)`**)
-  - **Proton-CachyOS** (`CachyOS/proton-cachyos`, `x86_64_v3` Steam Linux Runtime — stable `-slr` & `-nightly` pre-releases — `Proton-CachyOS-Latest-x86_64_v3` / **`Proton-CachyOS Latest (x86_64-v3)`**)
+Frog Tarball checks GitHub releases, verifies `.tar.gz` and `.tar.xz` downloads, swaps updates safely in place, sets up your app menu icons, and keeps rolling Steam Proton builds fresh so you don't have to re-pick Proton on every game after an update. It links directly against your system Qt 6 and `libarchive` libraries and stays out of your way.
 
-## Features
-- **No GitHub REST API required:** Checks releases via Atom feeds (`releases.atom`), `/releases/latest` redirect, and `/releases/expanded_assets/<tag>` with automatic **SHA-256** verification.
-- **Master-detail native Qt UI:** Compact categorized package list on the left and focused contextual actions + installation/integration inspector on the right, plus a collapsible **Activity Log**.
-- **Desktop integration health & repair:** Detects missing or outdated `.desktop` entries and icons, and lets you recreate desktop integration for any installed desktop app (or all of them at once).
-- **Advisory shared-library dependency checks (`ldd`):** Asynchronously inspects installed desktop ELF binaries on startup/refresh, after installs/updates, and on demand (`Manage → Check Dependencies`) to warn about missing `.so` libraries or `glibc`/`libstdc++` version mismatches without trying to auto-modify system packages; also verifies staged Frog Tarball binaries before self-updates.
-- **Pre-release channel detection:** Reads Electron `resources/app.asar` (`package.json`) and Steam Proton `version`/metadata files to detect whether the installed build is stable or pre-release, with contextual actions to install, update, switch channels, uninstall, or perform a full **Clean** wipe with exact path preview.
-- **Safe atomic updates:** Checks `/proc` so running apps aren't overwritten, extracts via system `libarchive` (blocking path traversal and escaping symlinks), stages on the same filesystem, and swaps atomically with rollback on error.
-- **First-run self-integration & self-updates:** Detects when launched from a download/extract directory or when `.desktop`/icon integration is missing, installs itself into your apps folder, and updates itself in-place.
-- **Configurable folders & test sandbox:** Change install paths in **Settings**, or pass `--root <dir>` (or `FROG_TARBALL_ROOT`) to isolate everything for testing.
+## What It Manages
 
-## Quick Start (Prebuilt Release)
+The app list is small and hardcoded on purpose: each project's archive layout, icon, version check, and cleanup paths are tested against real upstream releases so updates stay predictable and cleanup never deletes the wrong folder.
 
-1. Make sure the [Runtime Dependencies](#runtime-dependencies) below are installed on your system.
-2. Download `frog-tarball-<version>-linux-x86_64.tar.gz` from [Releases](https://github.com/williamloures/frog-tarball/releases).
-3. Extract it and run `./frog-tarball`.
-4. Click **Install & Integrate Now** on the top banner to place Frog Tarball in `~/apps/FrogTarball` and register its desktop launcher and icon.
+**Desktop apps** *(installed to `~/apps` by default, configurable in Settings, with an app menu shortcut and official icon)*:
+- **Frog Tarball** (`williamloures/frog-tarball`) — installs and updates itself (stable & pre-releases)
+- **Ferdium** (`ferdium/ferdium-app`) — stable & nightly pre-releases
+- **Heroic Games Launcher** (`Heroic-Games-Launcher/HeroicGamesLauncher`) — stable & beta pre-releases *(even a full Remove App & Data wipe leaves your downloaded games alone)*
+- **Teams for Linux** (`IsmaelMartinez/teams-for-linux`) — unofficial Microsoft Teams desktop client (stable releases)
 
-## Runtime Dependencies
+**Steam Compatibility Tools** *(installed to `~/.local/share/Steam/compatibilitytools.d/`, leaving any other Proton builds you installed untouched)*:
+- **Proton-GE** (`GloriousEggroll/proton-ge-custom`, `x86_64`) — shows up in Steam as **`GE-Proton (Latest)`**
+- **Proton-CachyOS** (`CachyOS/proton-cachyos`, `x86_64-v3` Steam Linux Runtime, stable & nightly pre-releases) — shows up in Steam as **`Proton-CachyOS Latest (x86_64-v3)`** *(requires an `x86_64-v3` / AVX2 CPU — Intel Haswell, AMD Excavator, or most desktop PCs from ~2015 onward)*
 
-Frog Tarball links directly against your system libraries (no bundled Qt or `libarchive` copies).
+Both Proton tools install into rolling folders with fixed Steam display names. Pick **`GE-Proton (Latest)`** or **`Proton-CachyOS Latest (x86_64-v3)`** in Steam once, and future updates apply to your games automatically without hunting through a growing list of old version numbers.
 
-### System & Binary Compatibility
-- **OS / Architecture:** 64-bit Linux (`x86_64`) with `/proc` mounted (used to detect running apps before atomic updates).
-- **Prebuilt releases:** Built on **Ubuntu 24.04 LTS**, requiring **`glibc` ≥ 2.39**, **`libstdc++` (GCC 13+)**, and **Qt ≥ 6.4**. On distributions with older base libraries, [build from source](#build-from-source) instead.
+## First Run
 
-### Required Libraries & Plugins
-- **Qt 6 (≥ 6.4):**
-  - Core modules: `Qt6Core`, `Qt6Gui`, `Qt6Widgets`, `Qt6Network`, `Qt6Xml`, `Qt6Concurrent`, `Qt6Svg` (`libQt6*.so.6`)
-  - **SVG icon/image plugin** (typically provided by `Qt6Svg`) for rendering Frog Tarball's icon and downloaded SVG app icons
-  - **TLS/SSL backend** (typically OpenSSL 3 via Qt's OpenSSL TLS plugin) + system CA certificates for HTTPS access to GitHub
-  - **Display platform plugin:** Wayland (`qt6-wayland`) for native Wayland sessions, or XCB for X11 / XWayland
-- **`libarchive` (`libarchive.so.13`)** built with **`gzip` (`zlib`)** and **`xz` (`liblzma`)** support for extracting `.tar.gz` and `.tar.xz` archives
-- **OpenGL / GLX (`libOpenGL.so.0`, `libGLX.so.0`)** (normally pulled in automatically by Qt 6 / Mesa / GPU drivers)
+1. Grab `frog-tarball-<version>-linux-x86_64.tar.gz` from [Releases](https://github.com/williamloures/frog-tarball/releases) and extract it (in Dolphin, your file manager, or with `tar`).
+2. Launch `frog-tarball` (double-click it in your file manager or run `./frog-tarball` in a terminal).
+   - If you're on **KDE Plasma 6**, you probably already have Qt 6. If double-clicking does nothing, open a terminal in that folder and run `./frog-tarball` to see which package from [Dependencies](#dependencies) below is missing (and check that the file is executable).
+3. Click **Install to Apps Folder** on the top banner. Frog Tarball copies itself to `~/apps/FrogTarball`, creates its app menu launcher and icon, and asks if you'd like to relaunch from there. Once it does, you can delete the downloaded archive and extracted folder.
+4. Keep your apps or Steam folder somewhere else? Open **Settings** from the toolbar to change your paths (saved in `~/.config/frog-tarball/settings.ini`). Changing a folder won't move anything you already have installed.
 
-### Optional Desktop Integration Utilities
-Used automatically if present in `PATH` (Frog Tarball works fine without them):
-- `xdg-open` — opens install folders and GitHub release pages from the UI
-- `update-desktop-database`, `gtk-update-icon-cache`, `kbuildsycoca6` — refreshes application launcher and icon caches after installing or removing `.desktop` entries and icons
+- **Using Proton in Steam:** Restart Steam after installing or updating a Proton tool, open a game's **Properties → Compatibility**, and pick **`GE-Proton (Latest)`** or **`Proton-CachyOS Latest (x86_64-v3)`**.
+- **Using Flatpak Steam?** Point the Steam Proton folder in **Settings** to `~/.var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d`.
 
-### Installing Runtime Dependencies by Distribution
+## Dependencies
+
+> **Prebuilt releases:** Compiled on **Ubuntu 24.04 LTS** (`x86_64` Linux, `glibc` ≥ 2.39, `libstdc++` from GCC 13+, Qt ≥ 6.4). On distros with older base libraries, [build from source](#build-from-source) instead.
+
+Install for your distro:
 
 - **Ubuntu 24.04+ / Debian 13+ (Trixie):**
   ```bash
   sudo apt install libqt6widgets6t64 libqt6network6t64 libqt6xml6t64 libqt6concurrent6t64 libqt6svg6 qt6-wayland libarchive13t64
   ```
-  *(Omit `qt6-wayland` on X11-only systems.)*
+  *(Skip `qt6-wayland` on X11-only setups.)*
 
 - **Fedora:**
   ```bash
@@ -73,28 +57,67 @@ Used automatically if present in `PATH` (Frog Tarball works fine without them):
   ```bash
   emerge dev-qt/qtbase dev-qt/qtsvg dev-qt/qtwayland app-arch/libarchive
   ```
-  *(Ensure `dev-qt/qtbase` has `gui widgets network ssl xml concurrent opengl` plus `wayland` and/or `X`, and `app-arch/libarchive` has `lzma`.)*
+  *(Make sure `dev-qt/qtbase` has `gui widgets network ssl xml concurrent opengl` plus `wayland` and/or `X`, and `app-arch/libarchive` has `zlib` and `lzma`.)*
 
 - **openSUSE Tumbleweed:**
   ```bash
   sudo zypper install libQt6Widgets6 libQt6Network6 libQt6Xml6 libQt6Concurrent6 libQt6Svg6 qt6-wayland libarchive13
   ```
 
+### Optional helpers
+
+Used automatically if present in your `PATH` (nothing breaks if they aren't):
+- `ldd` — checks installed desktop apps (and staged self-updates) for missing shared libraries
+- `xdg-open` — opens install folders and GitHub release pages from the app
+- `update-desktop-database`, `gtk-update-icon-cache`, `kbuildsycoca6` — refreshes desktop launcher and icon caches after installs or removals
+
+<details>
+<summary>Exact shared libraries & Qt plugins (for minimal or custom distros)</summary>
+
+- **System:** 64-bit Linux (`x86_64`) with `/proc` mounted
+- **Qt 6 (≥ 6.4):** `Qt6Core`, `Qt6Gui`, `Qt6Widgets`, `Qt6Network`, `Qt6Xml`, `Qt6Concurrent`, `Qt6Svg` (`libQt6*.so.6`), plus the SVG image/icon plugin, an HTTPS/TLS backend (usually OpenSSL 3 + system CA certificates), and a display plugin (`qt6-wayland` for Wayland or XCB for X11/XWayland)
+- **`libarchive` (`libarchive.so.13`):** built with `gzip` (`zlib`) and `xz` (`liblzma`) support
+- **OpenGL / GLX:** `libOpenGL.so.0`, `libGLX.so.0` (normally pulled in by Qt 6 / Mesa / GPU drivers)
+
+</details>
+
+## What It Does
+
+- **No GitHub account or API token needed:** Checks releases directly from GitHub and verifies SHA-256 checksums automatically whenever GitHub publishes them.
+- **Safe in-place updates:** Won't overwrite an app while it's running, unpacks archives safely, and restores your previous version if something fails.
+- **Stable & pre-release channels:** Detects what you already have installed so you can update in place, switch between stable and pre-release builds, launch installed desktop apps directly, uninstall cleanly, or run **Remove App & Data** after previewing every path it will delete.
+- **App menu launchers & icons:** Creates `.desktop` shortcuts and official icons, spots missing or outdated ones, and lets you repair them in one click.
+- **Missing-library heads-up:** Checks installed desktop apps (and Frog Tarball self-updates before replacing itself) in the background so you know right away if your distro is missing a shared library, without ever touching your system packages.
+- **Clean, native Qt 6 interface:** Lightweight desktop window following KDE Plasma ergonomics with a resizable **Activity Log**, collapsible **Build & Technical Details**, configurable folders in **Settings**, and a `--root` sandbox mode for testing.
+
+<details>
+<summary>Under the hood</summary>
+
+- **Release discovery:** Uses `/releases/latest` redirects, `releases.atom` feeds, and `/releases/expanded_assets/<tag>` (verifying SHA-256 digests whenever GitHub publishes them) with zero GitHub REST API calls. Proton-CachyOS tracks `-slr` stable and `-nightly` pre-release tags.
+- **Version detection:** Reads Electron `resources/app.asar` (`package.json`) for Electron apps and Steam Proton `version`/metadata files for Proton builds.
+- **Safety & atomic swaps:** Inspects `/proc` to catch running apps before updating, extracts via system `libarchive` while blocking `..` path traversal, absolute paths, and escaping symlinks, stages on the same filesystem, and swaps atomically with rollback on error. Patches `compatibilitytool.vdf` to stable internal keys (`GE-Proton-Latest` and `Proton-CachyOS-Latest-x86_64_v3`) without touching any other folders in `compatibilitytools.d`.
+- **Shared-library checks:** Runs `ldd` asynchronously on installed desktop ELF binaries on startup/refresh, after installs/updates, and on demand (`Manage → Check Dependencies`), filtering out libraries bundled inside the app directory. Staged Frog Tarball self-updates are checked before swapping so an incompatible `glibc`/Qt build won't replace a working binary.
+
+</details>
+
 ## Build from Source
 
-Requires a C++20 compiler, CMake ≥ 3.21, Ninja, `pkg-config`, and development headers for Qt 6 (`Core`, `Gui`, `Widgets`, `Network`, `Xml`, `Concurrent`, `Svg`, plus optional `Test`) and `libarchive`.
+You'll need a C++20 compiler, CMake ≥ 3.21, Ninja, `pkg-config`, and development headers for Qt 6 (`Core`, `Gui`, `Widgets`, `Network`, `Xml`, `Concurrent`, `Svg`, plus optional `Test`) and `libarchive`.
 
 ```bash
 cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
-ctest --test-dir build --output-on-failure
+QT_QPA_PLATFORM=offscreen ctest --test-dir build --output-on-failure
 ```
 
-### Safe Testing Sandbox
+### Safe Test Sandbox
+
+Want to poke around without touching your real `~/apps`, configs, or Steam folder? Redirect everything into a throwaway directory with `--root` (or `FROG_TARBALL_ROOT`):
+
 ```bash
 ./build/frog-tarball --root /tmp/frog-tarball-sandbox
 ```
 
 ## License
 
-Licensed under the [GNU General Public License v3.0](LICENSE).
+Licensed under the [GNU General Public License v3.0 or later](LICENSE).

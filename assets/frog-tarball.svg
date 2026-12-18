@@ -86,10 +86,10 @@
     <!-- Crisp outer rim re-stroke -->
     <circle cx="64" cy="82" r="36" fill="none" stroke="#0d1017" stroke-width="2.5"/>
 
-    <!-- Little kraft ".tar" knot/seal at strap intersection -->
+    <!-- Little kraft "TAR" knot/seal at strap intersection (font-independent vector paths) -->
     <rect x="52" y="74" width="24" height="16" rx="4" fill="#232936" stroke="#f6c453" stroke-width="2"/>
-    <text x="64" y="85.5" text-anchor="middle" font-family="DejaVu Sans, Noto Sans, sans-serif"
-          font-size="9.5" font-weight="800" fill="#fde293" letter-spacing="0.4">TAR</text>
+    <path d="M 55.5 79.2 H 60.5 M 58 79.2 V 85.2 M 61.7 85.2 L 64 79.2 L 66.3 85.2 M 62.5 83.2 H 65.5 M 68 85.2 V 79.2 H 70.6 C 72.1 79.2 72.1 82.2 70.6 82.2 H 68 M 70.2 82.2 L 72.2 85.2"
+          fill="none" stroke="#fde293" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
 
   <!-- === FROG PERCHED ON TOP OF TARBALL === -->
